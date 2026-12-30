@@ -327,6 +327,10 @@ pub(crate) enum NodeKind {
         flush: bool,
         /// 是否作为悬浮弹层绘制在锚点上方，不占据文档流高度。
         float_above: bool,
+        /// 上方放不下悬浮弹层时改画到锚点下方（`float` 为 `auto`）。
+        float_auto: bool,
+        /// 悬浮弹层的左沿与锚点的左沿对齐；为假时两者的右沿对齐。
+        float_start: bool,
         /// 悬浮弹层使用的页面控件标识，设置后以该控件的上沿为锚点。
         float_anchor: Option<Arc<str>>,
         /// 是否展开（为假时收起为零高度，配合标识平滑过渡）。

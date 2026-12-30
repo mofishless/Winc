@@ -1702,8 +1702,13 @@ fn title_states_for_wide_and_narrow_windows() {
         // 名称再长也和两个图标在同一行里。
         assert_eq!(header(&h), ["", "rename", "archive", "delete"]);
         export(&h, "title", width);
-        h.handle("winc/click", &click("regenerate-0"));
+        // 对话记录只有一条消息和它那一轮的结束（第 1 条）。
+        h.handle("winc/click", &click("regenerate-1"));
         export(&h, "history", width);
+        h.handle("winc/click", &click("history-cancel"));
+        // 从自己的消息下面重跑：弹层贴着那一行右侧的按钮。
+        h.handle("winc/click", &click("user-rerun-0"));
+        export(&h, "rerun", width);
         h.handle("winc/click", &click("history-cancel"));
     }
     // 复制之后：复制按钮换成绿色对勾。
@@ -2337,7 +2342,7 @@ fn fork_copies_the_conversation_and_continues_the_forked_session() {
 
 #[test]
 fn history_actions_restore_metadata_and_restart_without_discarded_turns() {
-    for action in ["user-rerun-0", "regenerate-0", "user-rollback-0"] {
+    for action in ["user-rerun-0", "regenerate-2", "user-rollback-0"] {
         let (mut h, fake, root) = conversing(true, |_| {});
         let key = h.tabs[&1].task.clone();
         h.handle("winc/click", &click(action));
@@ -2347,7 +2352,7 @@ fn history_actions_restore_metadata_and_restart_without_discarded_turns() {
         let nodes = shown(&h);
         for id in [
             "user-rerun-0",
-            "regenerate-0",
+            "regenerate-2",
             "user-rollback-0",
             "agent-meta-1",
             "edit-user-0",
@@ -2619,4 +2624,221 @@ fn slash_commands_follow_the_session_and_complete_before_submission() {
     send_text(&mut h, "/review src");
     assert_eq!(prompts(&fake), ["hello", "/review src"]);
     finish(h, &root);
+}
+
+/// 页面节点树里直接包含标识为 `id` 的节点的那个节点。
+fn parent_of<'a>(nodes: &'a [Json], id: &str) -> Option<&'a Json> {
+    nodes.iter().find_map(|node| {
+        if list(node, "children")
+            .iter()
+            .any(|child| text(child, "id") == Some(id))
+        {
+            return Some(node);
+        }
+        parent_of(list(node, "children"), id)
+    })
+}
+
+/// 回滚和重跑的确认是贴着点过的那个按钮的悬浮层，不占页面顶部：点回复下面的「重新生成回复」，
+/// 弹层排在那一行后面、锚在它的按钮上，前一轮和后一轮各贴各的；点自己消息下面的「从此处重新
+/// 运行」或「回滚到这里」，弹层锚在那个按钮上，这一行等确认期间一直显示。取消或点到别处后收起。
+#[test]
+fn confirm_popover_floats_beside_the_button_that_was_clicked() {
+    let (mut h, fake, root) = conversing(true, |_| {});
+    let answer = |h: &mut Host, fake: &crate::fake::Fake, body: &str| {
+        fake.send(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"S","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{body}"}}}}}}}}"#
+        ));
+        end_turn(h, fake);
+    };
+    answer(&mut h, &fake, "first answer");
+    send_text(&mut h, "second question");
+    answer(&mut h, &fake, "second answer");
+    // 对话记录：消息 0、回复 1、结束 2、消息 3、回复 4、结束 5。
+    let popover = |h: &Host, anchor: &str, action: &str, message: &str| {
+        let nodes = shown(h);
+        let top = nodes
+            .iter()
+            .find(|n| text(n, "id") == Some("header"))
+            .unwrap();
+        assert_eq!(list(top, "children").len(), 1, "顶部一行里没有确认");
+        let popover = nodes
+            .iter()
+            .find(|n| text(n, "id") == Some("history-popover"))
+            .unwrap_or_else(|| panic!("没有贴着 {anchor} 的确认弹层"));
+        assert_eq!(text(popover, "float"), Some("auto"));
+        assert_eq!(text(popover, "floatAnchor"), Some(anchor));
+        assert_eq!(text(popover, "floatAlign"), Some("start"));
+        let inside = flat(std::slice::from_ref(popover));
+        assert_eq!(
+            text(inside[1], "text"),
+            Some(format!("{action} · {message}").as_str())
+        );
+        assert_eq!(
+            text(inside[2], "text"),
+            Some("将删除这条消息之后的对话。项目文件保留。")
+        );
+        assert_eq!(text(inside[4], "id"), Some("history-cancel"));
+        assert_eq!(text(inside[4], "text"), Some("取消"));
+        assert_eq!(text(inside[5], "id"), Some("history-confirm"));
+        assert_eq!(text(inside[5], "text"), Some(action));
+        // 弹层排在对话列表里紧跟锚定按钮所在的那一项：前端按顺序登记锚点。
+        let log = nodes.iter().find(|n| text(n, "id") == Some("log")).unwrap();
+        let siblings = list(log, "children");
+        let at = siblings
+            .iter()
+            .position(|n| text(n, "id") == Some("history-popover"))
+            .unwrap();
+        assert!(
+            flat(std::slice::from_ref(&siblings[at - 1]))
+                .iter()
+                .any(|n| text(n, "id") == Some(anchor)),
+            "弹层紧跟在 {anchor} 所在的项后面"
+        );
+    };
+    fn pending(h: &Host) -> Option<(usize, bool, &str)> {
+        h.tabs[&1]
+            .history
+            .as_ref()
+            .map(|p| (p.at, p.resend, p.button.as_str()))
+    }
+    /// 消息下面那一行操作什么时候显示：`Some` 是只在悬停时显示，`None` 是一直显示。
+    fn hover_only<'a>(h: &'a Host, button: &str) -> Option<&'a str> {
+        parent_of(&h.tabs[&1].previous, button).and_then(|row| text(row, "reveal"))
+    }
+    let gone = |h: &Host| {
+        assert!(
+            !shown(h)
+                .iter()
+                .any(|n| text(n, "id") == Some("history-popover")),
+            "确认弹层还在"
+        );
+        assert!(h.tabs[&1].history.is_none());
+    };
+
+    // 回复下面：每一轮结束的那一行都有自己的「重新生成回复」，弹层贴着点的那一行。
+    for (end, at, message) in [(2, 0, "hello"), (5, 3, "second question")] {
+        let button = format!("regenerate-{end}");
+        h.handle("winc/click", &click(&button));
+        popover(&h, &button, "重新运行", message);
+        assert_eq!(pending(&h), Some((at, true, button.as_str())));
+    }
+    h.handle("winc/click", &click("history-cancel"));
+    gone(&h);
+    // 点到别处也收起。
+    h.handle("winc/click", &click("regenerate-2"));
+    h.handle("winc/click", &click("options"));
+    gone(&h);
+    // 包括处理完不重画对话的点击，比如输入区里的上下文用量。
+    h.handle("winc/click", &click("regenerate-2"));
+    h.out.clear();
+    h.handle("winc/click", &click("usage"));
+    assert!(
+        h.out
+            .iter()
+            .any(|m| text(m, "method") == Some("winc/update")
+                && text(m.get("params").unwrap(), "id") == Some("log")),
+        "重画了对话，撤掉弹层：{:?}",
+        h.out
+            .iter()
+            .map(|m| text(m, "method").unwrap_or_default())
+            .collect::<Vec<_>>()
+    );
+    gone(&h);
+    // 自己的消息下面：弹层锚在点的那个按钮上，这一行等确认期间一直显示——指针移到弹层上
+    // 之后它也不收起；别的消息下面那一行照旧悬停才显示。取消后恢复。
+    for (button, action, at, resend, message) in [
+        ("user-rerun-3", "重新运行", 3, true, "second question"),
+        ("user-rollback-0", "回滚", 0, false, "hello"),
+    ] {
+        h.handle("winc/click", &click(button));
+        popover(&h, button, action, message);
+        assert_eq!(pending(&h), Some((at, resend, button)));
+        assert_eq!(hover_only(&h, button), None, "{button} 所在的行一直显示");
+        let other = if at == 0 {
+            "user-rerun-3"
+        } else {
+            "user-rerun-0"
+        };
+        assert_eq!(hover_only(&h, other), Some("previous"));
+        h.handle("winc/click", &click("history-cancel"));
+        gone(&h);
+        assert_eq!(hover_only(&h, button), Some("previous"));
+    }
+    // 在弹层里确认：照样重发所选的消息（截断对话后另起一个会话再发）。
+    h.handle("winc/click", &click("user-rerun-0"));
+    h.handle("winc/click", &click("history-confirm"));
+    gone(&h);
+    fake.ok(
+        "initialize",
+        r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}"#,
+    );
+    h.refresh();
+    fake.ok("session/new", r#"{"sessionId":"new"}"#);
+    h.refresh();
+    let sent = prompts(&fake);
+    assert_eq!(sent, ["hello", "second question", "hello"]);
+    finish(h, &root);
+}
+
+/// 长对话里的确认弹层样本，供编辑器的离屏布局测试使用：对话长到要滚动时，贴着最旧一轮和最新
+/// 一轮的两种，各有中文和英文。
+#[test]
+fn confirm_popover_fixtures_for_a_long_conversation() {
+    let export = |h: &Host, name: &str| {
+        if let Some(dir) = std::env::var_os("WINC_AGENT_FIXTURES") {
+            std::fs::write(
+                PathBuf::from(dir).join(format!("{name}.json")),
+                arr(h.tabs[&1].previous.clone()).compact(),
+            )
+            .unwrap();
+        }
+    };
+    for (zh, name) in [(true, "long"), (false, "long-en")] {
+        let (mut h, fake, root) = conversing(zh, |_| {});
+        for turn in 0..12 {
+            if turn > 0 {
+                let text = match zh {
+                    true => format!("第 {turn} 个问题"),
+                    false => format!("Question {turn}"),
+                };
+                send_text(&mut h, &text);
+            }
+            for line in 0..8 {
+                let text = match zh {
+                    true => {
+                        format!("第 {turn} 轮回复的第 {line} 行。这段文字用来把对话撑到需要滚动。")
+                    }
+                    false => format!(
+                        "Line {line} of answer {turn}. This text makes the conversation long enough to scroll."
+                    ),
+                };
+                fake.send(&format!(
+                    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"S","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}\n"}}}}}}}}"#
+                ));
+            }
+            end_turn(&mut h, &fake);
+        }
+        h.handle(
+            "winc/pageResized",
+            &obj([("tab", num(1.)), ("page", s("task")), ("width", num(940.))]),
+        );
+        // 每轮三条记录：消息、回复、结束。最旧的一轮（第 2 条）和最新的一轮（第 35 条）各留一份。
+        assert_eq!(
+            h.runner
+                .as_ref()
+                .unwrap()
+                .task(&h.tabs[&1].task)
+                .unwrap()
+                .timeline
+                .entries()
+                .len(),
+            36
+        );
+        for end in [2, 35] {
+            h.handle("winc/click", &click(&format!("regenerate-{end}")));
+            export(&h, &format!("history-{name}-{end}"));
+        }
+        finish(h, &root);
+    }
 }

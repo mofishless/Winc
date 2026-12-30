@@ -155,6 +155,15 @@ impl Host {
         sent
     }
     pub(super) fn handle(&mut self, method: &str, p: &Json) {
+        self.dispatch(method, p);
+        // 点到别处时确认弹层跟着收起。有的处理直接返回、不重画页面，这里补画一次，弹层不留下来。
+        if let Some(tab) = self.dismissed.take()
+            && self.tabs.contains_key(&tab)
+        {
+            self.render(tab);
+        }
+    }
+    fn dispatch(&mut self, method: &str, p: &Json) {
         let tab = count(p, "tab").unwrap_or_default();
         let id = text(p, "id").unwrap_or_default();
         let value = text(p, "value").unwrap_or_default();
@@ -289,8 +298,12 @@ impl Host {
         let Some(task) = r.task(&key).filter(|t| !t.elsewhere) else {
             return;
         };
-        if matches!(method, "winc/click" | "winc/submit") && id != "history-confirm" {
-            t.history = None;
+        if matches!(method, "winc/click" | "winc/submit")
+            && id != "history-confirm"
+            && t.history.take().is_some()
+        {
+            // 页面上还画着确认弹层：处理完这次事件后重画，把它撤掉。
+            self.dismissed = Some(tab);
         }
         // 名称、归档和删除的图标在标题旁；已归档的任务也能改名或恢复。
         if method == "winc/click"
@@ -375,7 +388,7 @@ impl Host {
             }
             ("winc/click", "history-cancel") => {}
             ("winc/click", "history-confirm") => {
-                let Some((i, resend)) = t.history.take() else {
+                let Some(History { at: i, resend, .. }) = t.history.take() else {
                     return;
                 };
                 if !t.can_rewind(task)
@@ -409,9 +422,19 @@ impl Host {
                     || id.starts_with("user-rerun-")
                     || id.starts_with("regenerate-") =>
             {
+                // 「重新生成回复」在每一轮的结束行上，标识后面是那一行的位置，重跑的是它前面最近的
+                // 一条消息。同一轮可能不止一行结束（取消之后停止的通知才到），按行编号，各行的
+                // 按钮标识才不相同，确认弹层也才知道贴着哪一行。
+                let reply = number(id, "regenerate-").and_then(|end| {
+                    task.timeline
+                        .entries()
+                        .get(..end)?
+                        .iter()
+                        .rposition(|entry| matches!(entry, Entry::User { .. }))
+                });
                 let Some(i) = number(id, "user-rollback-")
                     .or_else(|| number(id, "user-rerun-"))
-                    .or_else(|| number(id, "regenerate-"))
+                    .or(reply)
                 else {
                     return;
                 };
@@ -421,7 +444,11 @@ impl Host {
                         .any(|node| pages::find(node, id).is_some())
                 {
                     t.confirm_delete = false;
-                    t.history = Some((i, !id.starts_with("user-rollback-")));
+                    t.history = Some(History {
+                        at: i,
+                        resend: !id.starts_with("user-rollback-"),
+                        button: id.to_owned(),
+                    });
                 }
             }
             ("winc/click", _) if id.starts_with("edit-user-") => {
