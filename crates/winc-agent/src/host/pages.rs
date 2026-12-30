@@ -1057,6 +1057,7 @@ impl Host {
     }
     fn composer(&self, task: &Task, t: &Tab, fresh: bool) -> Json {
         let mut controls = vec![];
+        let connecting = self.runner.as_ref().is_some_and(|r| r.connecting(&task.id));
         let busy = matches!(
             task.state,
             State::Running | State::Starting | State::Cancelling
@@ -1131,6 +1132,17 @@ impl Host {
             // 编辑消息时只有它的文字在主输入区：草稿的引用、路径提示和图片先收起，结束编辑后回来。
             if t.edit.is_none() {
                 let commands = t.commands(task);
+                let loading = self
+                    .runner
+                    .as_ref()
+                    .is_some_and(|r| r.loading_commands(&task.id));
+                let show_commands = !commands.is_empty()
+                    || t.draft == "/"
+                    || loading
+                    || matches!(task.state, State::Failed { .. });
+                if connecting && t.command_cursor.is_none() && task.turn.is_none() {
+                    controls.push(muted(self.tr("正在连接智能体…", "Connecting to agent…")));
+                }
                 controls.push(obj([
                     ("type", s("input")),
                     ("id", s("prompt")),
@@ -1143,7 +1155,7 @@ impl Host {
                                 .into())
                         } else if !commands.is_empty() {
                             arr(["up", "down", "enter", "tab", "escape"].map(s).into())
-                        } else if t.command_cursor.is_some() && t.draft == "/" {
+                        } else if t.command_cursor.is_some() && (t.draft == "/" || connecting) {
                             arr(vec![s("enter"), s("escape")])
                         } else {
                             Json::Null
@@ -1159,8 +1171,8 @@ impl Host {
                         "placeholder",
                         s(if fresh {
                             self.tr(
-                                "描述任务，输入 @ 引用文件或目录…",
-                                "Describe a task or type @ to reference a path…",
+                                "描述任务，输入 @ 引用文件或目录，/ 选择指令…",
+                                "Describe a task, type @ for files or / for commands…",
                             )
                         } else if busy {
                             self.tr(
@@ -1178,9 +1190,9 @@ impl Host {
                 if let Some(cursor) = t.lookup.cursor {
                     controls.push(self.path_popup(t, cursor, fresh));
                 } else if let Some(cursor) = t.command_cursor
-                    && (!commands.is_empty() || t.draft == "/")
+                    && show_commands
                 {
-                    controls.push(self.command_popup(&commands, cursor, t, fresh));
+                    controls.push(self.command_popup(&commands, cursor, t, fresh, task, loading));
                 }
                 if !t.images.is_empty() {
                     controls.push(btn(
@@ -1196,7 +1208,7 @@ impl Host {
             }
             let mut bar = vec![];
             let mut extra = vec![];
-            if fresh {
+            if fresh || (task.timeline.entries().is_empty() && task.turn.is_none()) {
                 bar.push(select(
                     "agent",
                     self.available.iter().map(|a| s(a.name)).collect(),
@@ -1325,16 +1337,29 @@ impl Host {
         cursor: usize,
         t: &Tab,
         fresh: bool,
+        task: &Task,
+        loading: bool,
     ) -> Json {
         let mut children = vec![toolbar(vec![
             muted(self.tr("指令", "Commands")),
             spacer(),
             plain_button("command-close", "×"),
         ])];
-        if commands.is_empty() {
+        if loading {
             children.push(muted(self.tr(
-                "当前智能体尚未提供指令",
-                "No commands provided by this agent yet",
+                "正在连接智能体并获取指令…",
+                "Connecting to agent and loading commands…",
+            )));
+        } else if matches!(task.state, State::Failed { .. }) {
+            children.push(toolbar(vec![
+                muted(self.tr("连接失败", "Connection failed")),
+                spacer(),
+                plain_button("command-retry", self.tr("重试", "Retry")),
+            ]));
+        } else if commands.is_empty() {
+            children.push(muted(self.tr(
+                "已连接，暂未收到指令。可直接输入完整指令。",
+                "Connected. No commands received yet. You can type a command directly.",
             )));
         } else {
             let rows = commands

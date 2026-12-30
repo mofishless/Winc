@@ -232,9 +232,8 @@ fn active(tab: Option<u64>) -> Json {
 fn click(id: &str) -> Json {
     obj([("tab", num(1.)), ("page", s("task")), ("id", s(id))])
 }
-/// 建好一个带假 agent 的宿主：新建的任务开在 1 号标签，第一条消息已经发出，`initialize` 还在等
-/// 应答。`before` 在任务页打开之前运行。
-fn begun(zh: bool, before: impl FnOnce(&mut Host)) -> (Host, crate::fake::Fake, PathBuf) {
+/// 新建任务并打开到 1 号标签，尚未启动智能体。
+fn fresh_task(zh: bool, before: impl FnOnce(&mut Host)) -> (Host, crate::fake::Fake, PathBuf) {
     let root = std::env::temp_dir().join(crate::store::fresh_id());
     let store = Store::open(Some(root.clone()), &root).unwrap();
     let fake = crate::fake::Fake::default();
@@ -263,6 +262,12 @@ fn begun(zh: bool, before: impl FnOnce(&mut Host)) -> (Host, crate::fake::Fake, 
             ("path", s(file.to_string_lossy())),
         ]),
     );
+    (host, fake, root)
+}
+
+/// 第一条消息已经发出，`initialize` 还在等应答。
+fn begun(zh: bool, before: impl FnOnce(&mut Host)) -> (Host, crate::fake::Fake, PathBuf) {
+    let (mut host, fake, root) = fresh_task(zh, before);
     host.handle(
         "winc/submit",
         &obj([
@@ -2618,5 +2623,110 @@ fn slash_commands_follow_the_session_and_complete_before_submission() {
     assert_eq!(h.tabs[&1].draft, "/review ");
     send_text(&mut h, "/review src");
     assert_eq!(prompts(&fake), ["hello", "/review src"]);
+    finish(h, &root);
+}
+
+#[test]
+fn slash_on_fresh_task_connects_once_and_accepts_early_commands() {
+    let (mut h, fake, root) = fresh_task(true, |_| {});
+    let task = h.tabs[&1].task.clone();
+    input(&mut h, "prompt", "普通 / 文字");
+    assert!(fake.launches().is_empty());
+    input(&mut h, "prompt", "/");
+    input(&mut h, "prompt", "/re");
+    assert_eq!(fake.launches().len(), 1);
+    assert!(
+        shown(&h)
+            .iter()
+            .any(|n| text(n, "text") == Some("正在连接智能体并获取指令…"))
+    );
+    fake.ok(
+        "initialize",
+        r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
+    );
+    h.refresh();
+    fake.send(r#"{"method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review"}]}}}"#);
+    fake.ok("session/new", r#"{"sessionId":"S"}"#);
+    h.refresh();
+    assert!(shown(&h).iter().any(|n| text(n, "text") == Some("/review")));
+    let state = h.runner.as_ref().unwrap().task(&task).unwrap();
+    assert!(state.timeline.entries().is_empty() && state.turn.is_none());
+    assert_eq!(state.state, State::Ready);
+    assert!(prompts(&fake).is_empty());
+    prompt_key(&mut h, "enter");
+    assert_eq!(h.tabs[&1].draft, "/review ");
+    send_text(&mut h, "/review src");
+    assert_eq!(fake.launches().len(), 1);
+    assert_eq!(prompts(&fake), ["/review src"]);
+    finish(h, &root);
+}
+
+#[test]
+fn agent_selection_replaces_a_warm_session_and_submission_waits_for_connection() {
+    let (mut h, fake, root) = fresh_task(true, |_| {});
+    let select = |h: &mut Host, name| {
+        let index = h
+            .available
+            .iter()
+            .position(|agent| agent.id == name)
+            .unwrap();
+        h.handle(
+            "winc/change",
+            &obj([
+                ("id", s("agent")),
+                ("page", s("task")),
+                ("tab", num(1.)),
+                ("value", num(index as f64)),
+            ]),
+        );
+    };
+    input(&mut h, "prompt", "草稿");
+    select(&mut h, "codex");
+    assert_eq!(fake.launches()[0].0, "codex");
+    fake.ok(
+        "initialize",
+        r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
+    );
+    h.refresh();
+    fake.ok("session/new", r#"{"sessionId":"C"}"#);
+    fake.send(r#"{"method":"session/update","params":{"sessionId":"C","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"plan"}]}}}"#);
+    h.refresh();
+    select(&mut h, "claude");
+    assert_eq!(h.tabs[&1].draft, "草稿");
+    assert_eq!(fake.launches()[1].0, "claude");
+    assert!(fake.terminated());
+    let task = h.runner.as_ref().unwrap().task(&h.tabs[&1].task).unwrap();
+    assert!(task.session.is_none() && task.commands.is_empty());
+    input(&mut h, "prompt", "/");
+    send_text(&mut h, "真正的消息");
+    assert!(prompts(&fake).is_empty());
+    fake.ok(
+        "initialize",
+        r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
+    );
+    h.refresh();
+    fake.ok("session/new", r#"{"sessionId":"A"}"#);
+    h.refresh();
+    assert_eq!(fake.launches().len(), 2);
+    assert_eq!(prompts(&fake), ["真正的消息"]);
+    finish(h, &root);
+}
+
+#[test]
+fn command_connection_failure_preserves_query_and_can_retry() {
+    let (mut h, fake, root) = fresh_task(false, |_| {});
+    input(&mut h, "prompt", "/");
+    fake.exit(1);
+    h.refresh();
+    assert!(
+        shown(&h)
+            .iter()
+            .any(|n| text(n, "id") == Some("command-retry"))
+    );
+    assert!(shown(&h).iter().any(|n| text(n, "id") == Some("agent")));
+    h.handle("winc/click", &click("command-retry"));
+    assert_eq!(fake.launches().len(), 2);
+    assert_eq!(h.tabs[&1].draft, "/");
+    assert!(prompts(&fake).is_empty());
     finish(h, &root);
 }

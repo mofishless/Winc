@@ -175,6 +175,10 @@ struct Live {
     asks: Vec<(String, Json)>,
     /// agent 在初始化时报告的名称与版本，建立会话时记到任务里。
     about: Option<String>,
+    /// 有些适配器先推送命令，再应答 session/new 或 session/load。
+    early_commands: Option<(Option<String>, Vec<crate::acp::SlashCommand>)>,
+    /// 会话应答与首条指令通知可以分批抵达。只推迟空提示，不推迟发送。
+    command_deadline: Option<Instant>,
     /// 部分客户端会回显带上历史的完整提示词，避免重复写入记录。
     replay_prompt: Option<String>,
     /// 启动的时刻。
@@ -198,6 +202,8 @@ impl Live {
             waiting: Vec::new(),
             asks: Vec::new(),
             about: None,
+            early_commands: None,
+            command_deadline: None,
             replay_prompt: None,
             launched: Instant::now(),
             cancel_at: None,
@@ -334,6 +340,13 @@ impl Runner {
     /// 任务的标签关了。没有进程在跑时不再占用它。
     pub fn close(&mut self, id: &str) {
         self.opened.remove(id);
+        if self
+            .tasks
+            .get(id)
+            .is_some_and(|task| task.turn.is_none() && task.timeline.entries().is_empty())
+        {
+            self.drop_link(id);
+        }
         self.release(id);
     }
 
@@ -407,21 +420,72 @@ impl Runner {
         Ok(task)
     }
 
-    /// 一条消息都还没发时，换一个 agent 或换一个工作目录。
-    pub fn prepare(&mut self, id: &str, agent: &str, cwd: &Path) -> bool {
-        if !self.starts.contains_key(agent) {
-            return false;
+    /// 仅建立或恢复会话。连接中的输入仍可编辑，实际提交才创建一轮。
+    pub(crate) fn activate(&mut self, id: &str) {
+        let Some(task) = self.tasks.get_mut(id) else {
+            return;
+        };
+        if task.elsewhere
+            || task.archived
+            || !self.claims.contains_key(id)
+            || !matches!(task.state, State::Ready | State::Failed { .. })
+        {
+            return;
         }
+        if let Some(live) = self.links.get_mut(id) {
+            if live.idle_since.is_some() {
+                live.idle_since = Some(Instant::now());
+            }
+            return;
+        }
+        task.state = State::Ready;
+        self.launch(id);
+        self.dirty.insert(id.to_owned());
+    }
+
+    pub(crate) fn connecting(&self, id: &str) -> bool {
+        self.links.get(id).is_some_and(drive::settling)
+    }
+
+    pub(crate) fn loading_commands(&self, id: &str) -> bool {
+        self.links
+            .get(id)
+            .is_some_and(|live| drive::settling(live) || live.command_deadline.is_some())
+    }
+
+    /// 第一条消息发出前可以切换智能体或工作树，原先预先建立的会话随之失效。
+    pub fn prepare(&mut self, id: &str, agent: &str, cwd: &Path) -> bool {
         let Some(task) = self.tasks.get_mut(id) else {
             return false;
         };
-        if task.elsewhere || task.session.is_some() || !task.timeline.entries().is_empty() {
+        if !self.starts.contains_key(agent)
+            || !self.claims.contains_key(id)
+            || task.elsewhere
+            || task.archived
+            || task.turn.is_some()
+            || !task.timeline.entries().is_empty()
+            || task.restart_at.is_some()
+        {
             return false;
         }
+        if task.agent == agent && task.cwd == cwd {
+            self.activate(id);
+            return true;
+        }
+        // 选择智能体即连接。只切换目录时，已经启动的智能体才需要重连。
+        let restart = task.agent != agent || self.links.contains_key(id);
         task.agent = agent.to_owned();
         task.cwd = cwd.to_path_buf();
+        task.session = None;
+        task.usage = None;
+        task.commands.clear();
+        task.state = State::Ready;
+        self.drop_link(id);
         self.touch(id);
         self.save(id);
+        if restart {
+            self.activate(id);
+        }
         true
     }
 
@@ -446,6 +510,7 @@ impl Runner {
         next.state = State::Ready;
         next.updated = now_ms();
         next.usage = None;
+        next.commands.clear();
         if let Some(session) = &mut next.session {
             session.fork = false;
         }
@@ -559,7 +624,14 @@ impl Runner {
         let mut cancels = Vec::new();
         let mut idles = Vec::new();
         let mut saves = Vec::new();
-        for (id, live) in &self.links {
+        for (id, live) in &mut self.links {
+            if live
+                .command_deadline
+                .is_some_and(|deadline| now >= deadline)
+            {
+                live.command_deadline = None;
+                self.dirty.insert(id.clone());
+            }
             if drive::settling(live) && now.duration_since(live.launched) >= self.timing.startup {
                 timeouts.push(id.clone());
             } else if live
@@ -567,12 +639,9 @@ impl Runner {
                 .is_some_and(|at| now.duration_since(at) >= self.timing.cancel)
             {
                 cancels.push(id.clone());
-            } else if live.resumable
-                && self
-                    .tasks
-                    .get(id)
-                    .is_some_and(|task| task.state == State::Ready)
-                && live.waiting.is_empty()
+            } else if self.tasks.get(id).is_some_and(|task| {
+                task.state == State::Ready && (live.resumable || task.timeline.entries().is_empty())
+            }) && live.waiting.is_empty()
                 && live
                     .idle_since
                     .is_some_and(|since| now.duration_since(since) >= self.timing.idle)

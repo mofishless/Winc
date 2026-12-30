@@ -488,3 +488,30 @@ fn handshake() {
     let _ = std::fs::remove_dir_all(dir);
     assert!(results.iter().all(Result::is_ok));
 }
+
+#[test]
+fn activating_an_idle_conversation_never_resends_the_previous_prompt() {
+    let dir = scratch();
+    let fake = Fake::default();
+    let mut runner = make_runner(&fake, &dir);
+    let id = runner.create("codex", &dir).unwrap().id;
+    running(&mut runner, &fake, &id);
+    fake.ok("session/prompt", r#"{"stopReason":"end_turn"}"#);
+    runner.poll();
+    let history = runner.task(&id).unwrap().timeline.clone();
+    runner.drop_link(&id);
+    runner.activate(&id);
+    fake.ok("initialize", HELLO);
+    runner.poll();
+    fake.send(r#"{"method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"replay"}}}}"#);
+    fake.ok("session/load", "{}");
+    runner.poll();
+    assert!(runner.loading_commands(&id));
+    assert_eq!(fake.requests("session/prompt").len(), 1);
+    assert_eq!(runner.task(&id).unwrap().timeline, history);
+    runner.links.get_mut(&id).unwrap().command_deadline = Some(std::time::Instant::now());
+    assert!(runner.poll().contains(&Signal::Task(id.clone())));
+    assert!(!runner.loading_commands(&id));
+    runner.shutdown();
+    std::fs::remove_dir_all(dir).unwrap();
+}

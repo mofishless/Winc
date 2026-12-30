@@ -313,18 +313,30 @@ impl Host {
         match (method, id) {
             ("winc/input", "prompt") => {
                 t.submitted = None;
+                let opening = t.command_cursor.is_none();
                 t.draft = value.into();
                 t.suffix = count(p, "caretByte")
                     .map(|n| n as usize)
                     .filter(|&i| value.is_char_boundary(i))
                     .map_or(0, |i| value.len() - i);
                 if t.search(&task.cwd) {
+                    if t.command_cursor.is_some() && (opening || value == "/") {
+                        r.activate(&key);
+                    }
                     self.render_composer(tab);
                 }
                 return;
             }
             ("winc/key", "prompt") if t.command_cursor.is_some() => {
                 self.command_action(tab, text(p, "key").unwrap_or_default());
+                return;
+            }
+            ("winc/click", "command-retry") => {
+                if matches!(task.state, State::Failed { .. }) {
+                    r.activate(&key);
+                    self.focus_prompt(tab);
+                    self.render(tab);
+                }
                 return;
             }
             ("winc/click", _) if id.starts_with("command-") => {
@@ -518,7 +530,7 @@ impl Host {
             ("winc/submit", "prompt") => {
                 if t.draft == value
                     && t.command_cursor.is_some()
-                    && (value == "/" || !t.commands(task).is_empty())
+                    && (value == "/" || r.connecting(&key) || !t.commands(task).is_empty())
                 {
                     self.command_action(tab, "enter");
                     return;
@@ -563,7 +575,9 @@ impl Host {
             ("winc/change", "agent") => {
                 if let Some(a) = index.and_then(|i| self.available.get(i)) {
                     let cwd = task.cwd.clone();
-                    r.prepare(&key, a.id, &cwd);
+                    if r.prepare(&key, a.id, &cwd) {
+                        t.command_cursor = t.command_cursor.map(|_| 0);
+                    }
                 }
             }
             ("winc/change", "place") => {

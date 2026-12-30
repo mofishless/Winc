@@ -64,14 +64,15 @@ impl Runner {
         task.updated = now;
         self.touch(id);
         self.save(id);
-        let running = self.links.contains_key(id);
-        if running {
+        if self.links.contains_key(id) && !self.connecting(id) {
             self.send_prompt(id, text);
         } else {
             if let Some(task) = self.tasks.get_mut(id) {
                 task.state = State::Starting;
             }
-            self.launch(id);
+            if !self.links.contains_key(id) {
+                self.launch(id);
+            }
         }
         self.list_dirty = true;
     }
@@ -237,7 +238,18 @@ impl Runner {
             return self.replied(id, request.clone(), result.clone(), error.clone());
         }
         // 恢复会话之后 agent 会把历史重发一遍，这些更新不并进记录。
-        if matches!(message, Message::Notice { .. }) && self.links.get(id).is_some_and(settling) {
+        if let Message::Notice { method, params } = &message
+            && let Some(live) = self.links.get_mut(id).filter(|live| settling(live))
+        {
+            if method == acp::UPDATE
+                && let Some(update) = params.get("update")
+                && crate::json::text(update, "sessionUpdate") == Some("available_commands_update")
+                && let acp::Meaning::Update(Update::Commands(commands)) =
+                    acp::meaning(&message, None)
+            {
+                let session = crate::json::text(params, "sessionId").map(str::to_owned);
+                live.early_commands = Some((session, commands));
+            }
             return;
         }
         let session = self
@@ -455,6 +467,7 @@ impl Runner {
         let Some(live) = self.links.get_mut(id) else {
             return;
         };
+        live.early_commands = None;
         match live.link.request(method, &params) {
             Some(request) => {
                 live.waiting.push((request, kind));
@@ -482,21 +495,22 @@ impl Runner {
                     .collect()
             })
             .unwrap_or_default();
-        let (about, fork_capable) = self
-            .links
-            .get_mut(id)
-            .map(|live| (live.about.take(), live.fork_session))
-            .unwrap_or((None, false));
-        let waiting = self
-            .tasks
-            .get(id)
-            .is_some_and(|task| task.state == State::Starting);
+        let Some(live) = self.links.get_mut(id) else {
+            return;
+        };
         if let Some(task) = self.tasks.get_mut(id) {
+            if let Some((source, commands)) = live.early_commands.take()
+                && source.is_none_or(|source| source == session)
+            {
+                task.commands = commands;
+            } else {
+                live.command_deadline = Some(Instant::now() + std::time::Duration::from_secs(2));
+            }
             task.session = Some(Session {
                 id: session,
-                about,
+                about: live.about.take(),
                 options,
-                fork: fork_capable,
+                fork: live.fork_session,
             });
             if fork {
                 task.state = State::Ready;
@@ -517,7 +531,9 @@ impl Runner {
         if let Some(live) = self.links.get_mut(id) {
             live.idle_since = Some(Instant::now());
         }
-        let text = self.tasks.get(id).and_then(|task| {
+        // 恢复已有任务只为读取指令时，绝不能重发上一轮的用户消息。
+        let pending = self.tasks.get(id).and_then(|task| {
+            task.turn.as_ref()?;
             task.timeline
                 .entries()
                 .iter()
@@ -527,38 +543,23 @@ impl Runner {
                     _ => None,
                 })
         });
-        if !fork
-            && waiting
-            && let Some(text) = text
-        {
-            let replay = self.tasks.get(id).and_then(|task| {
-                let at = task.restart_at?;
-                Some(with_history(task.timeline.entries().get(..at)?, &text))
-            });
-            if let Some(body) = &replay
-                && body != &text
-                && let Some(live) = self.links.get_mut(id)
-            {
-                live.replay_prompt = Some(body.clone());
-            }
-            self.send_prompt(id, replay.as_deref().unwrap_or(&text));
-            if replay.is_some()
-                && let Some(task) = self.tasks.get_mut(id)
-                && task.state == State::Running
-            {
-                task.restart_at = None;
-                self.save(id);
-            }
+        if let Some(text) = pending {
+            self.send_prompt(id, &text);
+        } else {
+            self.save(id);
         }
         self.touch(id);
         if fork {
             self.list_dirty = true;
-            self.save(id);
         }
     }
 
-    /// 发出 `session/prompt`，这一轮开始。
+    /// 发出 `session/prompt`，这一轮开始。预先建立的会话也要在首次发送时带上回退后的历史。
     fn send_prompt(&mut self, id: &str, text: &str) {
+        let replay = self.tasks.get(id).and_then(|task| {
+            let at = task.restart_at?;
+            Some(with_history(task.timeline.entries().get(..at)?, text))
+        });
         let Some(session) = self
             .tasks
             .get(id)
@@ -570,7 +571,12 @@ impl Runner {
         let Some(live) = self.links.get_mut(id) else {
             return;
         };
-        let mut params = acp::prompt(&session, text);
+        if let Some(body) = &replay
+            && body != text
+        {
+            live.replay_prompt = Some(body.clone());
+        }
+        let mut params = acp::prompt(&session, replay.as_deref().unwrap_or(text));
         if let Some(images) = self.images.remove(id)
             && let Json::Object(fields) = &mut params
             && let Some(Json::Array(blocks)) = fields.get_mut("prompt")
@@ -583,8 +589,12 @@ impl Runner {
                 live.idle_since = None;
                 if let Some(task) = self.tasks.get_mut(id) {
                     task.state = State::Running;
+                    task.restart_at = None;
                 }
                 self.touch(id);
+                if replay.is_some() {
+                    self.save(id);
+                }
             }
             None => self.fail(id, Fail::Exited, String::new()),
         }
@@ -614,6 +624,9 @@ impl Runner {
                 false
             }
             Update::Commands(commands) => {
+                if let Some(live) = self.links.get_mut(id) {
+                    live.command_deadline = None;
+                }
                 if let Some(task) = self.tasks.get_mut(id) {
                     task.commands.clone_from(commands);
                 }
@@ -758,6 +771,7 @@ impl Runner {
         let Some(live) = self.links.remove(id) else {
             return;
         };
+        let connecting = settling(&live);
         live.link.terminate();
         let detail = if stderr.trim().is_empty() {
             format!("{ended:?}")
@@ -765,6 +779,7 @@ impl Runner {
             stderr
         };
         match state {
+            _ if connecting => self.fail(id, Fail::Exited, detail),
             Some(State::Starting | State::Running) => self.fail(id, Fail::Exited, detail),
             Some(State::Cancelling) => self.turn_ended(id, StopReason::Cancelled, None),
             _ => {}
@@ -782,6 +797,7 @@ impl Runner {
         }
         let now = now_ms();
         if let Some(task) = self.tasks.get_mut(id) {
+            task.commands.clear();
             task.state = State::Failed { fail, detail };
             task.updated = now;
         }
