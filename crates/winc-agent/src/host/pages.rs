@@ -1130,39 +1130,25 @@ impl Host {
             }
             // 编辑消息时只有它的文字在主输入区：草稿的引用、路径提示和图片先收起，结束编辑后回来。
             if t.edit.is_none() {
-                if !t.paths.is_empty() {
-                    let refs = t
-                        .paths
-                        .iter()
-                        .enumerate()
-                        .map(|(i, path)| {
-                            obj([
-                                ("type", s("button")),
-                                ("style", s("chip")),
-                                ("id", s(format!("detach-{i}"))),
-                                ("text", s(path)),
-                                ("dismiss", flag(true)),
-                                (
-                                    "tooltip",
-                                    s(format!(
-                                        "{} · {path}",
-                                        self.tr("移除引用", "Remove reference")
-                                    )),
-                                ),
-                            ])
-                        })
-                        .collect();
-                    controls.push(obj([
-                        ("type", s("box")),
-                        ("id", s("attached")),
-                        ("maxHeight", num(88.)),
-                        ("gap", num(4.)),
-                        ("children", arr(refs)),
-                    ]));
-                }
+                let commands = t.commands(task);
                 controls.push(obj([
                     ("type", s("input")),
                     ("id", s("prompt")),
+                    ("pathChips", flag(true)),
+                    (
+                        "keys",
+                        if t.lookup.cursor.is_some() {
+                            arr(["up", "down", "enter", "tab", "shift+tab", "escape"]
+                                .map(s)
+                                .into())
+                        } else if !commands.is_empty() {
+                            arr(["up", "down", "enter", "tab", "escape"].map(s).into())
+                        } else if t.command_cursor.is_some() && t.draft == "/" {
+                            arr(vec![s("enter"), s("escape")])
+                        } else {
+                            Json::Null
+                        },
+                    ),
                     ("value", s(&t.draft)),
                     ("multiline", flag(true)),
                     ("minLines", num(if fresh { 3. } else { 2. })),
@@ -1183,29 +1169,18 @@ impl Host {
                             )
                         } else {
                             self.tr(
-                                "回复智能体，输入 @ 引用路径…",
-                                "Reply or type @ to reference a path…",
+                                "回复智能体，输入 @ 引用路径，/ 选择指令…",
+                                "Reply, type @ for files or / for commands…",
                             )
                         }),
                     ),
                 ]));
-                if t.lookup.busy {
-                    controls.push(muted(self.tr("正在搜索路径…", "Finding paths…")));
-                }
-                for (i, path) in t.mentions.iter().enumerate() {
-                    let mut line = vec![chip(
-                        &format!("mention-{i}"),
-                        path,
-                        self.tr("引用路径", "Reference path"),
-                    )];
-                    if path.ends_with('/') {
-                        line.push(chip(
-                            &format!("browse-{i}"),
-                            self.tr("进入", "Browse"),
-                            path,
-                        ));
-                    }
-                    controls.push(row(line));
+                if let Some(cursor) = t.lookup.cursor {
+                    controls.push(self.path_popup(t, cursor, fresh));
+                } else if let Some(cursor) = t.command_cursor
+                    && (!commands.is_empty() || t.draft == "/")
+                {
+                    controls.push(self.command_popup(&commands, cursor, t, fresh));
                 }
                 if !t.images.is_empty() {
                     controls.push(btn(
@@ -1344,6 +1319,185 @@ impl Host {
             ("children", arr(controls)),
         ])
     }
+    fn command_popup(
+        &self,
+        commands: &[&crate::acp::SlashCommand],
+        cursor: usize,
+        t: &Tab,
+        fresh: bool,
+    ) -> Json {
+        let mut children = vec![toolbar(vec![
+            muted(self.tr("指令", "Commands")),
+            spacer(),
+            plain_button("command-close", "×"),
+        ])];
+        if commands.is_empty() {
+            children.push(muted(self.tr(
+                "当前智能体尚未提供指令",
+                "No commands provided by this agent yet",
+            )));
+        } else {
+            let rows = commands
+                .iter()
+                .enumerate()
+                .map(|(i, cmd)| {
+                    let mut line = vec![label(&format!("/{}", cmd.name))];
+                    if !cmd.description.is_empty() {
+                        line.push(muted(&cmd.description));
+                    }
+                    obj([
+                        ("type", s("box")),
+                        ("id", s(format!("command-{i}"))),
+                        ("click", flag(true)),
+                        ("selected", flag(i == cursor.min(commands.len() - 1))),
+                        ("gap", num(1.)),
+                        ("children", arr(line)),
+                    ])
+                })
+                .collect();
+            children.push(obj([
+                ("type", s("box")),
+                ("id", s("command-list")),
+                ("maxHeight", num(t.list_height(fresh))),
+                ("gap", num(0.)),
+                ("children", arr(rows)),
+            ]));
+            children.push(obj([("type", s("separator"))]));
+            let hint = &commands[cursor.min(commands.len() - 1)].hint;
+            children.push(muted(if hint.is_empty() {
+                self.tr(
+                    "↑↓ 选择    ↵ / Tab 补全    Esc 关闭",
+                    "↑↓ Select    ↵ / Tab Complete    Esc Close",
+                )
+            } else {
+                hint
+            }));
+        }
+        obj([
+            ("type", s("box")),
+            ("id", s("command-popup")),
+            ("float", s("above")),
+            ("floatAnchor", s("prompt")),
+            ("gap", num(4.)),
+            ("children", arr(children)),
+        ])
+    }
+
+    fn path_popup(&self, t: &Tab, cursor: usize, fresh: bool) -> Json {
+        let query = context::query(&t.draft[..t.draft.len() - t.suffix]).map_or("", |(_, q)| q);
+        let dir = query.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let start = cursor / search::PAGE * search::PAGE;
+        let mut head = if dir.is_empty() {
+            vec![muted(self.tr("文件", "Files"))]
+        } else {
+            vec![
+                plain_button("paths-parent", "↑ .."),
+                muted(&format!("{dir}/")),
+            ]
+        };
+        head.push(spacer());
+        if t.mentions.len() > search::PAGE {
+            head.push(plain_button("paths-prev", "‹"));
+            head.push(muted(&format!(
+                "{} / {}",
+                start / search::PAGE + 1,
+                t.mentions.len().div_ceil(search::PAGE)
+            )));
+            head.push(plain_button("paths-next", "›"));
+        }
+        head.push(plain_button("paths-close", "×"));
+        let mut children = vec![toolbar(head)];
+        if t.lookup.busy {
+            children.push(muted(self.tr("正在搜索路径…", "Finding paths…")));
+        } else if t.mentions.is_empty() {
+            children.push(muted(
+                self.tr("没有匹配的文件或文件夹", "No matching files or folders"),
+            ));
+        } else {
+            let rows = t
+                .mentions
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(search::PAGE)
+                .map(|(i, path)| {
+                    self.path_row(
+                        i,
+                        path.strip_prefix(query)
+                            .filter(|_| query.ends_with('/'))
+                            .unwrap_or(path),
+                        i == cursor,
+                    )
+                })
+                .collect();
+            children.push(obj([
+                ("type", s("box")),
+                ("id", s("paths-list")),
+                ("gap", num(0.)),
+                ("maxHeight", num(t.list_height(fresh))),
+                ("children", arr(rows)),
+            ]));
+        }
+        children.push(obj([("type", s("separator"))]));
+        let keys = if t.width < 420 {
+            self.tr(
+                "↑↓ 选择   ↵ 引用   Tab 进入   Esc 关闭",
+                "↑↓ Move  ↵ Add  Tab Open  Esc Close",
+            )
+        } else {
+            self.tr(
+                "↑ ↓  导航     ↵  引用     Tab  进入文件夹     Esc  关闭",
+                "↑ ↓  Navigate     ↵  Reference     Tab  Open folder     Esc  Close",
+            )
+        };
+        children.push(muted(keys));
+        obj([
+            ("type", s("box")),
+            ("id", s("paths-popup")),
+            ("float", s("above")),
+            ("floatAnchor", s("prompt")),
+            ("gap", num(4.)),
+            ("children", arr(children)),
+        ])
+    }
+
+    fn path_row(&self, i: usize, name: &str, selected: bool) -> Json {
+        let folder = name.ends_with('/');
+        let icon = if folder {
+            "winc:folder"
+        } else if name.ends_with(".md") {
+            "winc:markdown"
+        } else {
+            "winc:file"
+        };
+        let mut cells = vec![obj([
+            ("type", s("text")),
+            ("icon", s(icon)),
+            ("text", s(name)),
+        ])];
+        if folder {
+            cells.push(obj([
+                ("type", s("button")),
+                ("id", s(format!("browse-{i}"))),
+                ("text", s("›")),
+                (
+                    "tooltip",
+                    s(self.tr("进入文件夹 (Tab)", "Open folder (Tab)")),
+                ),
+                ("subtle", flag(true)),
+            ]));
+        }
+        obj([
+            ("type", s("box")),
+            ("id", s(format!("mention-{i}"))),
+            ("direction", s("row")),
+            ("click", flag(true)),
+            ("selected", flag(selected)),
+            ("pad", num(if folder { 0. } else { 3. })),
+            ("children", arr(cells)),
+        ])
+    }
+
     /// 输入区上方的悬浮用量详情。只使用 agent 实际报告的上下文用量。
     fn usage_popup(&self, used: u64, size: u64) -> Json {
         let ratio = used as f64 / size as f64;
@@ -1740,5 +1894,15 @@ pub(super) fn login_helps(fail: Fail, detail: &str) -> bool {
             crate::acp::sign_in_words(detail)
         }
         Fail::Missing | Fail::Program | Fail::Protocol => false,
+    }
+}
+
+impl Tab {
+    fn list_height(&self, fresh: bool) -> f64 {
+        // 新任务的输入区在页面正中，已有消息时在底部。
+        let height = self.height.unwrap_or(640);
+        let room = if fresh { height / 2 } else { height };
+        let reserve = if fresh { 160 } else { 220 };
+        room.saturating_sub(reserve).clamp(56, 280) as f64
     }
 }

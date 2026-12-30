@@ -962,13 +962,12 @@ impl Flow<'_> {
                 if !fit_end {
                     x += ((available - width) / 2.0).floor();
                 }
-                if *float_above {
-                    if let Some(anchor) = float_anchor
+                if *float_above
+                    && let Some(anchor) = float_anchor
                         .as_ref()
                         .and_then(|id| self.anchors.iter().rev().find(|anchor| &anchor.id == id))
-                    {
-                        x = anchor.x + anchor.w - width;
-                    }
+                {
+                    x = anchor.x + anchor.w - width;
                 }
                 let grows = *grow && self.grows && !*row && !*float_above;
                 let outer = std::mem::replace(&mut self.grows, grows);

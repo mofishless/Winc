@@ -721,11 +721,9 @@ fn mentions_complete_paths_including_spaces_and_ignore_escapes() {
     wait_search(&mut h);
     assert_eq!(h.tabs[&1].mentions, ["my src/例.rs"]);
     h.handle("winc/click", &click("mention-0"));
-    assert_eq!(h.tabs[&1].draft, "看 ");
-    assert_eq!(h.tabs[&1].paths, ["my src/例.rs"]);
+    assert_eq!(h.tabs[&1].draft, r#"看 @"my src/例.rs""#);
     assert_eq!(context::reference("my src/"), "@\"my src/\"");
-    h.handle("winc/click", &click("detach-0"));
-    assert!(h.tabs[&1].paths.is_empty());
+    assert!(!shown(&h).iter().any(|n| text(n, "id") == Some("attached")));
     input(&mut h, "prompt", "@my");
     input(&mut h, "prompt", "@例r");
     wait_search(&mut h);
@@ -1122,12 +1120,15 @@ fn edit_resends_a_copy_and_keeps_current_draft_and_paths() {
     // 取消后草稿和引用原样回来，回到页面的草稿输入框要求一次焦点；再画一次就不要求了。
     h.handle("winc/click", &click("discard-edit"));
     assert!(h.tabs[&1].edit.is_none());
-    assert_eq!(text(node(&h, "prompt"), "value"), Some("unsent draft"));
+    assert_eq!(
+        text(node(&h, "prompt"), "value"),
+        Some(h.tabs[&1].draft.as_str())
+    );
     assert_eq!(node(&h, "prompt").get("focus"), Some(&Json::Bool(true)));
     h.handle("winc/click", &click("options"));
     assert_eq!(node(&h, "prompt").get("focus"), Some(&Json::Bool(false)));
     h.handle("winc/click", &click("options"));
-    assert!(has(&h, "detach-0") && !has(&h, "revision"));
+    assert!(has(&h, "prompt") && !has(&h, "revision"));
     assert_eq!(
         shown(&h)
             .iter()
@@ -1147,9 +1148,11 @@ fn edit_resends_a_copy_and_keeps_current_draft_and_paths() {
     h.handle("winc/click", &click("send"));
     assert_eq!(prompts(&fake), ["hello", "modified"]);
     assert!(h.tabs[&1].edit.is_none());
-    assert_eq!(h.tabs[&1].draft, "unsent draft");
-    assert_eq!(h.tabs[&1].paths, ["local file"]);
-    assert_eq!(text(node(&h, "prompt"), "value"), Some("unsent draft"));
+    assert_eq!(h.tabs[&1].draft, r#"unsent draft @"local file""#);
+    assert_eq!(
+        text(node(&h, "prompt"), "value"),
+        Some(h.tabs[&1].draft.as_str())
+    );
     assert_eq!(node(&h, "prompt").get("focus"), Some(&Json::Bool(true)));
     end_turn(&mut h, &fake);
 
@@ -1249,8 +1252,7 @@ fn drafts_reopen_by_project_and_task_without_auto_sending() {
     );
     h.refresh();
     let tab = &h.tabs[&1];
-    assert_eq!(tab.draft, "草稿");
-    assert_eq!(tab.paths, ["src"]);
+    assert_eq!(tab.draft, r#"草稿 @"src""#);
     assert!(tab.paused);
     assert_eq!(tab.queue[0].1, "manual resume");
     assert!(fake.launches().is_empty());
@@ -1860,7 +1862,11 @@ fn composer_states_for_wide_and_narrow_windows() {
             );
             let nodes = shown(&h);
             let has = |id| nodes.iter().any(|n| text(n, "id") == Some(id));
-            assert!(has(action) && has("detach-0") && has("detach-1"));
+            assert!(has(action) && !has("attached"));
+            assert_eq!(
+                winc_config::plugin::path_chips(&h.tabs[&1].draft).count(),
+                2
+            );
             assert_eq!(has("usage"), width >= 380);
             assert_eq!(has("enqueue"), action == "stop" && width >= 420);
             if let Some(usage) = nodes.iter().find(|n| text(n, "id") == Some("usage")) {
@@ -2002,8 +2008,7 @@ fn switching_tasks_flushes_latest_text_and_keeps_references_and_queue_separate()
     let b = r
         .draft(&second.id)
         .expect("flush second draft on tab change");
-    assert_eq!(text(&a, "text"), Some("新草稿"));
-    assert_eq!(list(&a, "paths"), &[s("src/first.rs")]);
+    assert_eq!(text(&a, "text"), Some(r#"新草稿 @"src/first.rs""#));
     assert_eq!(list(&a, "queue"), &[s("排队内容")]);
     assert_eq!(text(&b, "text"), Some("第二个任务"));
     assert!(list(&b, "paths").is_empty() && list(&b, "queue").is_empty());
@@ -2029,7 +2034,8 @@ fn search_switches_worktrees_and_sends_only_selected_paths() {
     wait_search(&mut host);
     assert_eq!(host.tabs[&1].mentions, ["modules/ui/src/WindowPanel.rs"]);
     host.handle("winc/click", &click("mention-0"));
-    input(&mut host, "prompt", "检查 @modules/ui/src");
+    let next = format!("{} @modules/ui/src", host.tabs[&1].draft);
+    input(&mut host, "prompt", &next);
     wait_search(&mut host);
     assert_eq!(host.tabs[&1].mentions[0], "modules/ui/src/");
     host.handle("winc/click", &click("mention-0"));
@@ -2406,4 +2412,211 @@ fn history_actions_restore_metadata_and_restart_without_discarded_turns() {
         );
         finish(h, &root);
     }
+}
+
+fn prompt_key(host: &mut Host, key: &str) {
+    host.handle(
+        "winc/key",
+        &obj([
+            ("tab", num(1.)),
+            ("page", s("task")),
+            ("id", s("prompt")),
+            ("key", s(key)),
+        ]),
+    );
+}
+
+#[test]
+fn path_popup_browses_one_level_and_keyboard_attaches_without_submitting() {
+    let (mut h, _, root) = conversing(true, |_| {});
+    std::fs::write(root.join(".ignore"), "agents/\n").unwrap();
+    for dir in [
+        "client", "docs", "icons", "my src", "platform", "scripts", "server", "web",
+    ] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    for file in [
+        "AGENTS.md",
+        "docker-compose.yml",
+        "README.md",
+        "my src/例.rs",
+        "web/main.js",
+    ] {
+        std::fs::write(root.join(file), "").unwrap();
+    }
+    input(&mut h, "prompt", "@");
+    wait_search(&mut h);
+    let paths = &h.tabs[&1].mentions;
+    assert_eq!(&paths[..4], ["client/", "docs/", "icons/", "my src/"]);
+    assert!(!paths.iter().any(|p| p.contains("例.rs")));
+    for _ in 0..3 {
+        prompt_key(&mut h, "down");
+    }
+    let nodes = shown(&h);
+    let node = |id: &str| *nodes.iter().find(|n| text(n, "id") == Some(id)).unwrap();
+    assert_eq!(text(node("paths-popup"), "floatAnchor"), Some("prompt"));
+    assert_eq!(text(node("paths-popup"), "float"), Some("above"));
+    assert_eq!(node("mention-3").get("selected"), Some(&flag(true)));
+    assert!(list(node("prompt"), "keys").contains(&s("enter")));
+    if let Some(dir) = std::env::var_os("WINC_AGENT_FIXTURES") {
+        let t = &h.tabs[&1];
+        std::fs::write(
+            PathBuf::from(&dir).join("paths.json"),
+            arr(t.previous.clone()).compact(),
+        )
+        .unwrap();
+        let task = h.runner.as_mut().unwrap().create("claude", &root).unwrap();
+        h.tabs.insert(
+            2,
+            Tab {
+                task: task.id,
+                draft: t.draft.clone(),
+                mentions: t.mentions.clone(),
+                ..Tab::default()
+            },
+        );
+        h.tabs.get_mut(&2).unwrap().lookup.cursor = Some(3);
+        h.render(2);
+        std::fs::write(
+            PathBuf::from(&dir).join("new-paths.json"),
+            arr(h.tabs[&2].previous.clone()).compact(),
+        )
+        .unwrap();
+    }
+    prompt_key(&mut h, "tab");
+    wait_search(&mut h);
+    assert_eq!(h.tabs[&1].draft, "@\"my src/");
+    assert_eq!(h.tabs[&1].mentions, ["my src/例.rs"]);
+    prompt_key(&mut h, "shift+tab");
+    wait_search(&mut h);
+    assert_eq!(h.tabs[&1].draft, "@");
+    prompt_key(&mut h, "up");
+    assert_eq!(
+        h.tabs[&1].lookup.cursor,
+        Some(h.tabs[&1].mentions.len() - 1)
+    );
+    prompt_key(&mut h, "down");
+    prompt_key(&mut h, "enter");
+    assert_eq!(h.tabs[&1].draft, r#"@"client/""#);
+    assert!(h.tabs[&1].queue.is_empty());
+    assert!(
+        !shown(&h)
+            .iter()
+            .any(|n| text(n, "id") == Some("paths-popup"))
+    );
+    finish(h, &root);
+}
+
+#[test]
+fn path_popup_cancels_pending_search_and_handles_empty_and_paged_results() {
+    let (mut h, _, root) = conversing(false, |_| {});
+    input(&mut h, "prompt", "literal @");
+    h.handle(
+        "winc/submit",
+        &obj([
+            ("page", s("task")),
+            ("tab", num(1.)),
+            ("id", s("prompt")),
+            ("value", s("literal @")),
+        ]),
+    );
+    assert!(h.tabs[&1].queue.is_empty());
+    prompt_key(&mut h, "escape");
+    h.refresh();
+    assert_eq!(h.tabs[&1].draft, "literal @");
+    assert!(h.tabs[&1].lookup.cursor.is_none());
+    input(&mut h, "prompt", "@absent/");
+    wait_search(&mut h);
+    assert!(
+        shown(&h)
+            .iter()
+            .any(|n| text(n, "text") == Some("No matching files or folders"))
+    );
+    prompt_key(&mut h, "enter");
+    assert!(h.tabs[&1].queue.is_empty());
+    std::fs::create_dir(root.join("src")).unwrap();
+    for i in 0..=search::PAGE {
+        std::fs::write(root.join(format!("src/{i:03}.rs")), "").unwrap();
+    }
+    input(&mut h, "prompt", "read @src/");
+    wait_search(&mut h);
+    h.handle("winc/click", &click("paths-next"));
+    assert_eq!(h.tabs[&1].lookup.cursor, Some(search::PAGE));
+    prompt_key(&mut h, "enter");
+    assert_eq!(
+        h.tabs[&1].draft,
+        format!(r#"read @"src/{:03}.rs""#, search::PAGE)
+    );
+    finish(h, &root);
+}
+
+#[test]
+fn inline_paths_keep_their_position_in_the_draft_and_prompt() {
+    let (mut h, fake, root) = conversing(true, |_| {});
+    end_turn(&mut h, &fake);
+    std::fs::create_dir(root.join("docs")).unwrap();
+    let path = "docs/client-update-check-2026-11-30.md";
+    std::fs::write(root.join(path), "").unwrap();
+    let prefix = "引用测试 @client-up";
+    h.handle(
+        "winc/input",
+        &obj([
+            ("tab", num(1.)),
+            ("page", s("task")),
+            ("id", s("prompt")),
+            ("value", s(format!("{prefix} 继续"))),
+            ("caretByte", num(prefix.len() as f64)),
+        ]),
+    );
+    wait_search(&mut h);
+    prompt_key(&mut h, "enter");
+    assert_eq!(h.tabs[&1].draft, format!("引用测试 @\"{path}\" 继续"));
+    assert!(!shown(&h).iter().any(|n| text(n, "id") == Some("attached")));
+    if let Some(dir) = std::env::var_os("WINC_AGENT_FIXTURES") {
+        std::fs::write(
+            PathBuf::from(dir).join("inline.json"),
+            arr(h.tabs[&1].previous.clone()).compact(),
+        )
+        .unwrap();
+    }
+    h.handle("winc/click", &click("send"));
+    assert_eq!(prompts(&fake)[1], format!("引用测试 @{path} 继续"));
+    finish(h, &root);
+}
+
+#[test]
+fn slash_commands_follow_the_session_and_complete_before_submission() {
+    let (mut h, fake, root) = conversing(true, |_| {});
+    end_turn(&mut h, &fake);
+    input(&mut h, "prompt", "/");
+    let has = |h: &Host, id: &str| shown(h).iter().any(|n| text(n, "id") == Some(id));
+    assert!(has(&h, "command-popup") && !has(&h, "command-0"));
+    fake.send(r#"{"method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"压缩会话上下文"},{"name":"review","description":"审查更改","input":{"hint":"可选参数：文件路径"}},{"name":"invalid command"}]}}}"#);
+    h.refresh();
+    assert!(has(&h, "command-1") && !has(&h, "command-2"));
+    prompt_key(&mut h, "down");
+    if let Some(dir) = std::env::var_os("WINC_AGENT_FIXTURES") {
+        std::fs::write(
+            PathBuf::from(dir).join("commands.json"),
+            arr(h.tabs[&1].previous.clone()).compact(),
+        )
+        .unwrap();
+    }
+    prompt_key(&mut h, "enter");
+    assert_eq!(h.tabs[&1].draft, "/review ");
+    assert!(!has(&h, "command-popup"));
+    assert_eq!(prompts(&fake), ["hello"]);
+    input(&mut h, "prompt", "a /review");
+    assert!(!has(&h, "command-popup"));
+    input(&mut h, "prompt", "/co");
+    assert!(has(&h, "command-0") && !has(&h, "command-1"));
+    prompt_key(&mut h, "escape");
+    assert_eq!(h.tabs[&1].draft, "/co");
+    assert!(!has(&h, "command-popup"));
+    input(&mut h, "prompt", "/rev");
+    h.handle("winc/click", &click("command-0"));
+    assert_eq!(h.tabs[&1].draft, "/review ");
+    send_text(&mut h, "/review src");
+    assert_eq!(prompts(&fake), ["hello", "/review src"]);
+    finish(h, &root);
 }

@@ -1733,7 +1733,10 @@ fn agent_composer_fixtures() {
     app.page_interaction(Some(doc));
     update_node(&mut app, "composer", idle);
     paint(&mut app);
-    assert_eq!(page_field_text(&app, doc, "prompt").as_deref(), Some(""));
+    assert_eq!(
+        page_field_text(&app, doc, "prompt").as_deref(),
+        Some(r#"@"src/host/pages.rs" @"tests/""#)
+    );
     assert_eq!(typing(&mut app), None);
     delete_for_test(&root).unwrap();
 }
@@ -2361,5 +2364,143 @@ fn agent_title_fixtures() {
             "{name}-dark"
         );
     }
+    delete_for_test(&root).unwrap();
+}
+
+/// 由 winc-agent 的 `path_popup` 测试导出实际对话页，核对候选层和键盘焦点。
+#[test]
+#[ignore = "requires WINC_AGENT_FIXTURES from winc-agent"]
+fn agent_path_popup() {
+    use winit::keyboard::{Key, NamedKey};
+    let dir = std::path::PathBuf::from(std::env::var_os("WINC_AGENT_FIXTURES").unwrap());
+    let (mut app, root) = page_app("agent-path-popup");
+    let doc = app.editor.active().unwrap().id;
+    for (width, name, action) in [
+        (310, "paths", "stop"),
+        (940, "paths", "stop"),
+        (940, "new-paths", "archive"),
+    ] {
+        agent_page(
+            &mut app,
+            &dir,
+            name,
+            width,
+            action,
+            &format!("{name}-{width}"),
+        );
+        let prompt = agent_hit(&app, "prompt").unwrap();
+        let (popup, _) = app.hits.page_popovers.last().unwrap();
+        assert!((prompt.y - popup.bottom()).abs() <= 12.);
+        assert!(popup.contains(prompt.x + 8., agent_hit(&app, "mention-3").unwrap().y));
+        assert!(agent_hit(&app, "browse-3").is_some());
+        app.focus_page_field(doc, "prompt".into());
+        app.code_fake_sent("acme.a");
+        assert!(app.page_field_key(&Key::Named(NamedKey::ArrowDown), false));
+        assert!(
+            sent_messages(&mut app)
+                .iter()
+                .any(|msg| msg.get("method") == Some(&text("winc/key")))
+        );
+        app.code_message(
+            "acme.a",
+            r#"{"id":21,"method":"winc/reveal","params":{"page":"main","id":"mention-10"}}"#,
+        );
+        paint(&mut app);
+        shoot_if_asked(&mut app, &format!("{name}-scroll-{width}"));
+        let file = agent_hit(&app, "mention-10").unwrap_or_else(|| panic!("{name}-{width}"));
+        app.on_mouse_move(file.x + 35., file.y + file.h / 2.);
+        app.on_mouse_down(MouseButton::Left);
+        app.on_mouse_up(MouseButton::Left);
+        assert!(
+            sent_messages(&mut app)
+                .iter()
+                .any(|msg| msg.get("method") == Some(&text("winc/click"))
+                    && msg.get("params").and_then(|p| p.get("id")) == Some(&text("mention-10")))
+        );
+        app.code_message(
+            "acme.a",
+            r#"{"id":22,"method":"winc/focus","params":{"page":"main","id":"prompt","at":"keep"}}"#,
+        );
+        paint(&mut app);
+        assert_eq!(
+            app.plugin_page(doc).unwrap().focus.as_deref(),
+            Some("prompt")
+        );
+    }
+    delete_for_test(&root).unwrap();
+}
+
+/// 使用 `inline_paths` 导出的草稿，验证行内标签的定位、移除和撤销。
+#[test]
+#[ignore = "requires WINC_AGENT_FIXTURES from winc-agent"]
+fn agent_inline_paths() {
+    let dir = std::path::PathBuf::from(std::env::var_os("WINC_AGENT_FIXTURES").unwrap());
+    for width in [940, 310] {
+        let (mut app, root) = page_app("agent-inline-paths");
+        let doc = app.editor.active().unwrap().id;
+        agent_page(
+            &mut app,
+            &dir,
+            "inline",
+            width,
+            "send",
+            &format!("inline-{width}"),
+        );
+        app.focus_page_field(doc, "prompt".into());
+        paint(&mut app);
+        let field = &mut app.focused_page_field().unwrap().field;
+        let original = field.text().to_owned();
+        let geometry = field.view.cached.upgrade().unwrap();
+        let (close, range) = geometry.chip_buttons[0].clone();
+        assert!(close.w > 0. && close.h > 0.);
+        assert!(
+            !geometry
+                .stops
+                .iter()
+                .any(|(at, _)| *at > range.start && *at < range.end)
+        );
+        field.set_caret(range.end, false);
+        field.move_caret(crate::field::Unit::Char, false, false);
+        assert_eq!(field.caret(), range.start);
+        app.on_mouse_move(close.x + close.w / 2., close.y + close.h / 2.);
+        app.on_mouse_down(MouseButton::Left);
+        app.on_mouse_up(MouseButton::Left);
+        let field = &mut app.focused_page_field().unwrap().field;
+        assert_eq!(field.text(), "引用测试  继续");
+        assert!(field.undo());
+        assert_eq!(field.text(), original);
+        field.set_caret(range.end, false);
+        assert!(field.delete(crate::field::Unit::Char, false));
+        assert_eq!(field.text(), "引用测试  继续");
+        delete_for_test(&root).unwrap();
+    }
+}
+
+/// 由 `slash_commands` 导出的 ACP 指令在弹窗中选择，回车只触发补全。
+#[test]
+#[ignore = "requires WINC_AGENT_FIXTURES from winc-agent"]
+fn agent_command_popup() {
+    use winit::keyboard::{Key, NamedKey};
+    let dir = std::path::PathBuf::from(std::env::var_os("WINC_AGENT_FIXTURES").unwrap());
+    let (mut app, root) = page_app("agent-command-popup");
+    let doc = app.editor.active().unwrap().id;
+    agent_fixture(&mut app, &dir, "commands", 940, "send");
+    let cmd = agent_hit(&app, "command-1").unwrap();
+    let (popup, _) = app.hits.page_popovers.last().unwrap();
+    assert!(popup.contains(cmd.x, cmd.y));
+    app.focus_page_field(doc, "prompt".into());
+    app.code_fake_sent("acme.a");
+    assert!(app.page_field_key(&Key::Named(NamedKey::Enter), false));
+    let messages = sent_messages(&mut app);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.get("method") == Some(&text("winc/key")))
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.get("method") == Some(&text("winc/submit")))
+    );
     delete_for_test(&root).unwrap();
 }

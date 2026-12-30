@@ -283,6 +283,8 @@ pub(crate) enum NodeKind {
         keys: InputKeys,
         /// 是否接收粘贴的图片和放下的文件。
         images: bool,
+        /// 将带引号的路径引用显示成可删除的行内标签。
+        path_chips: bool,
         /// 头一次出现在页面上时取得键盘焦点，页面当时正接收键盘才会发生。
         focus: bool,
         /// 横排中宽度随节点给出的初始文字，不占固定的 200 像素；放不下时让出宽度。

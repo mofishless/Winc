@@ -234,11 +234,12 @@ impl Host {
                     );
                     return;
                 }
-                let t = Tab::load(
+                let mut t = Tab::load(
                     r.task(key).unwrap(),
                     r.draft(key),
                     count(p, "width").unwrap_or(520),
                 );
+                t.height = count(p, "height");
                 self.tabs.insert(tab, t);
                 self.render(tab);
             } else {
@@ -261,9 +262,12 @@ impl Host {
         };
         let key = t.task.clone();
         if matches!(method, "winc/pageResized" | "winc/pageMoved") {
-            if let Some(width) = count(p, "width")
-                && t.width != width
-            {
+            let height = count(p, "height").or(t.height);
+            let resize_popup =
+                height != t.height && (t.lookup.cursor.is_some() || t.command_cursor.is_some());
+            t.height = height;
+            let width = count(p, "width").unwrap_or(t.width);
+            if width != t.width || resize_popup {
                 t.width = width;
                 if width < 380 {
                     t.usage_open = false;
@@ -310,59 +314,64 @@ impl Host {
             ("winc/input", "prompt") => {
                 t.submitted = None;
                 t.draft = value.into();
+                t.suffix = count(p, "caretByte")
+                    .map(|n| n as usize)
+                    .filter(|&i| value.is_char_boundary(i))
+                    .map_or(0, |i| value.len() - i);
                 if t.search(&task.cwd) {
                     self.render_composer(tab);
                 }
                 return;
             }
-            ("winc/click", _) if id.starts_with("mention-") || id.starts_with("browse-") => {
-                let browse = id.starts_with("browse-");
-                let Some(path) = number(id, if browse { "browse-" } else { "mention-" })
-                    .and_then(|i| t.mentions.get(i))
-                    .cloned()
-                else {
-                    return;
-                };
-                let Some((at, _)) = context::query(&t.draft) else {
-                    return;
-                };
-                let mut new = t.draft[..at].to_owned();
-                if browse {
-                    let reference = context::reference(&path);
-                    new.push_str(reference.trim_end_matches('"'));
-                    if new.chars().count() > 10_000 {
-                        return;
-                    }
-                } else if !t.paths.contains(&path) {
-                    if t.paths.len() >= 32 {
-                        self.notify(self.tr("最多引用 32 个路径", "Up to 32 references"));
-                        return;
-                    }
-                    t.paths.push(path);
-                }
-                let old = std::mem::replace(&mut t.draft, new.clone());
-                t.search(&task.cwd);
-                self.replace_prompt(tab, old, new);
-                self.render(tab);
+            ("winc/key", "prompt") if t.command_cursor.is_some() => {
+                self.command_action(tab, text(p, "key").unwrap_or_default());
                 return;
             }
-            ("winc/click", _) if id.starts_with("detach-") => {
-                if let Some(i) = number(id, "detach-").filter(|&i| i < t.paths.len()) {
-                    t.paths.remove(i);
-                    t.changed();
-                }
+            ("winc/click", _) if id.starts_with("command-") => {
+                self.command_action(tab, id);
+                return;
             }
-            ("winc/drop", "composer") => {
+            ("winc/focused", _)
+                if t.command_cursor.is_some() && id != "prompt" && !id.starts_with("command-") =>
+            {
+                self.command_action(tab, "escape");
+                return;
+            }
+            ("winc/key", "prompt") => {
+                self.path_action(tab, text(p, "key").unwrap_or_default());
+                return;
+            }
+            ("winc/click", _)
+                if id.starts_with("mention-")
+                    || id.starts_with("browse-")
+                    || id.starts_with("paths-") =>
+            {
+                self.path_action(tab, id);
+                return;
+            }
+            ("winc/focused", _)
+                if t.lookup.cursor.is_some()
+                    && id != "prompt"
+                    && !id.starts_with("browse-")
+                    && !id.starts_with("paths-") =>
+            {
+                self.path_action(tab, "escape");
+                return;
+            }
+            ("winc/drop", "composer") if t.edit.is_none() => {
+                let old = t.draft.clone();
                 for path in list(p, "paths").iter().filter_map(Json::as_str) {
-                    let path = paths::relative(path, &task.cwd);
-                    if t.paths.len() < 32
-                        && !t.paths.contains(&path)
-                        && !path.contains(char::is_control)
-                    {
-                        t.paths.push(path);
-                        t.changed();
-                    }
+                    t.append_path(&paths::relative(path, &task.cwd));
                 }
+                if t.draft != old {
+                    t.suffix = 0;
+                    t.command_cursor = None;
+                    t.search(&task.cwd);
+                    let new = t.draft.clone();
+                    self.replace_prompt(tab, old, new);
+                    self.render_composer(tab);
+                }
+                return;
             }
             ("winc/click", "history-cancel") => {}
             ("winc/click", "history-confirm") => {
@@ -507,20 +516,33 @@ impl Host {
                 return;
             }
             ("winc/submit", "prompt") => {
-                // 输入框收到 setInput 前连续按回车，只有第一次提交生效。
-                if t.submitted.as_deref() == Some(value)
-                    && t.paths.is_empty()
-                    && t.images.is_empty()
+                if t.draft == value
+                    && t.command_cursor.is_some()
+                    && (value == "/" || !t.commands(task).is_empty())
                 {
+                    self.command_action(tab, "enter");
+                    return;
+                }
+                // 紧跟在 @ 后的回车可能在宿主收到 keys 前就已发出。
+                if t.lookup.cursor.is_some() && t.draft == value {
+                    self.path_action(tab, "enter");
+                    return;
+                }
+                // 输入框收到 setInput 前连续按回车，只有第一次提交生效。
+                if t.submitted.as_deref() == Some(value) && t.images.is_empty() {
                     return;
                 }
                 t.draft = value.into();
+                t.suffix = 0;
                 t.changed();
                 self.submit(tab, false);
                 return;
             }
             ("winc/click", "usage") => {
                 if task.usage.is_some_and(|(_, size)| size > 0) && t.width >= 380 {
+                    t.lookup.close();
+                    t.mentions.clear();
+                    t.command_cursor = None;
                     t.usage_open = !t.usage_open;
                     self.render_composer(tab);
                 }
@@ -548,9 +570,21 @@ impl Host {
                 if let Some(place) = index.and_then(|i| self.places.get(i)) {
                     let agent = task.agent.clone();
                     if r.prepare(&key, &agent, &place.path) {
-                        t.paths.clear();
+                        let old = t.draft.clone();
+                        for span in winc_config::plugin::path_chips(&old)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                        {
+                            t.draft.replace_range(span, "");
+                        }
+                        t.suffix = 0;
                         t.lookup = Default::default();
                         t.search(&place.path);
+                        let new = t.draft.clone();
+                        if old != new {
+                            self.replace_prompt(tab, old, new);
+                        }
                     }
                 }
             }
@@ -678,6 +712,191 @@ impl Host {
                 false
             }
         }
+    }
+
+    fn command_action(&mut self, tab: u64, action: &str) {
+        let Some(t) = self.tabs.get_mut(&tab) else {
+            return;
+        };
+        let Some(cursor) = t.command_cursor else {
+            return;
+        };
+        let Some(task) = self.runner.as_ref().and_then(|r| r.task(&t.task)) else {
+            return;
+        };
+        let commands = t.commands(task);
+        let count = commands.len();
+        match action {
+            "escape" | "command-close" => t.command_cursor = None,
+            "up" | "down" if count > 0 => {
+                let next = if action == "up" {
+                    (cursor + count - 1) % count
+                } else {
+                    (cursor + 1) % count
+                };
+                t.command_cursor = Some(next);
+                self.render_composer(tab);
+                self.request(
+                    "winc/reveal",
+                    obj([
+                        ("page", s("task")),
+                        ("tab", num(tab as f64)),
+                        ("id", s(format!("command-{next}"))),
+                    ]),
+                );
+                return;
+            }
+            _ => {
+                let index = match action {
+                    "enter" | "tab" => cursor.min(count.saturating_sub(1)),
+                    _ => number(action, "command-").unwrap_or(count),
+                };
+                let Some(cmd) = commands.get(index) else {
+                    return;
+                };
+                let new = format!("/{} ", cmd.name);
+                let old = std::mem::replace(&mut t.draft, new.clone());
+                t.command_cursor = None;
+                t.suffix = 0;
+                t.changed();
+                self.replace_prompt(tab, old, new);
+            }
+        }
+        self.render_composer(tab);
+        if action.starts_with("command-") {
+            self.focus_prompt(tab);
+        }
+    }
+
+    /// 鼠标和键盘共用同一份候选，只有确认引用才把路径放进附件。
+    fn path_action(&mut self, tab: u64, action: &str) {
+        let Some(t) = self.tabs.get_mut(&tab) else {
+            return;
+        };
+        let Some(cursor) = t.lookup.cursor else {
+            return;
+        };
+        let Some(task) = self.runner.as_ref().and_then(|r| r.task(&t.task)) else {
+            return;
+        };
+        let end = t.draft.len() - t.suffix;
+        let Some((at, query)) = context::query(&t.draft[..end]) else {
+            return;
+        };
+        let count = t.mentions.len();
+        match action {
+            "escape" | "paths-close" => {
+                t.lookup.close();
+                t.mentions.clear();
+                self.render_composer(tab);
+                if action == "paths-close" {
+                    self.focus_prompt(tab);
+                }
+                return;
+            }
+            "up" | "down" | "paths-prev" | "paths-next" if count > 0 => {
+                let page = cursor / search::PAGE;
+                let pages = count.div_ceil(search::PAGE);
+                let next = match action {
+                    "up" => (cursor + count - 1) % count,
+                    "down" => (cursor + 1) % count,
+                    "paths-prev" => (page + pages - 1) % pages * search::PAGE,
+                    _ => (page + 1) % pages * search::PAGE,
+                };
+                t.lookup.cursor = Some(next);
+                if page != next / search::PAGE {
+                    self.render_composer(tab);
+                } else {
+                    // 方向键只更新高亮变化的两行。
+                    for i in [cursor, next] {
+                        let id = format!("mention-{i}");
+                        let Some(Json::Object(row)) = self
+                            .tabs
+                            .get_mut(&tab)
+                            .and_then(|t| t.previous.last_mut())
+                            .and_then(|node| pages::find_mut(node, &id))
+                        else {
+                            continue;
+                        };
+                        row.insert("selected".into(), flag(i == next));
+                        let node = Json::Object(row.clone());
+                        self.update(tab, "task", &id, node);
+                    }
+                }
+                if action.starts_with("paths-") {
+                    self.focus_prompt(tab);
+                }
+                self.request(
+                    "winc/reveal",
+                    obj([
+                        ("page", s("task")),
+                        ("tab", num(tab as f64)),
+                        ("id", s(format!("mention-{next}"))),
+                    ]),
+                );
+                return;
+            }
+            _ => {}
+        }
+        let mut new = t.draft[..at].to_owned();
+        if matches!(action, "shift+tab" | "paths-parent") {
+            let Some((dir, _)) = query.rsplit_once('/') else {
+                return;
+            };
+            let parent = dir.rfind('/').map_or("", |end| &dir[..=end]);
+            new.push_str(context::reference(parent).trim_end_matches('"'));
+        } else {
+            let (i, browse) = match action {
+                "enter" => (cursor, false),
+                "tab" => (cursor, true),
+                _ if let Some(i) = number(action, "mention-") => (i, false),
+                _ if let Some(i) = number(action, "browse-") => (i, true),
+                _ => return,
+            };
+            let Some(path) = t.mentions.get(i) else {
+                return;
+            };
+            if browse {
+                if !path.ends_with('/') {
+                    return;
+                }
+                new.push_str(context::reference(path).trim_end_matches('"'));
+                if new.chars().count() > 10_000 {
+                    return;
+                }
+            } else {
+                if winc_config::plugin::path_chips(&t.draft).count() >= 32 {
+                    self.notify(self.tr("最多引用 32 个路径", "Up to 32 references"));
+                    return;
+                }
+                new.push_str(&format!("@\"{path}\""));
+            }
+        }
+        new.push_str(&t.draft[end..]);
+        if new.chars().count() > 10_000 {
+            self.notify(self.tr("输入内容过长", "Message too long"));
+            return;
+        }
+        let old = std::mem::replace(&mut t.draft, new.clone());
+        t.search(&task.cwd);
+        self.replace_prompt(tab, old, new);
+        self.render_composer(tab);
+        if !matches!(action, "enter" | "tab" | "shift+tab") {
+            self.focus_prompt(tab);
+        }
+    }
+
+    // 点击浮层按钮会移走键盘焦点，已存在的输入框要显式请求恢复焦点。
+    fn focus_prompt(&mut self, tab: u64) {
+        self.request(
+            "winc/focus",
+            obj([
+                ("page", s("task")),
+                ("tab", num(tab as f64)),
+                ("id", s("prompt")),
+                ("at", s("keep")),
+            ]),
+        );
     }
 
     pub(super) fn replace_prompt(&mut self, tab: u64, old: String, new: String) {

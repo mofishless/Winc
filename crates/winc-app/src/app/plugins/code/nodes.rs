@@ -497,6 +497,7 @@ fn kind(item: &Json, id: Option<&str>, reader: &mut Reader) -> Option<NodeKind> 
                 enter_submits: false,
                 keys: InputKeys::default(),
                 images: false,
+                path_chips: false,
                 focus: false,
                 auto_width: false,
             })
@@ -606,6 +607,7 @@ fn kind(item: &Json, id: Option<&str>, reader: &mut Reader) -> Option<NodeKind> 
                 enter_submits: multiline && field("submit") == "enter",
                 keys: controls::input_keys(item)?,
                 images: flag(item, "images"),
+                path_chips: multiline && flag(item, "pathChips"),
                 focus: flag(item, "focus"),
                 auto_width: flag(item, "autoWidth"),
             })

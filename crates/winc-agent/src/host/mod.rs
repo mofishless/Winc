@@ -44,13 +44,16 @@ fn event(method: &str, params: Json) -> Json {
 struct Tab {
     task: String,
     width: u64,
+    height: Option<u64>,
     options_open: bool,
     usage_open: bool,
     draft: String,
     submitted: Option<String>,
     mentions: Vec<String>,
     lookup: search::Search,
-    paths: Vec<String>,
+    /// 光标后保留的正文字节数。
+    suffix: usize,
+    command_cursor: Option<usize>,
     queue: std::collections::VecDeque<(String, String)>,
     paused: bool,
     edit: Option<(usize, String)>,
