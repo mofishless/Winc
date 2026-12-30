@@ -326,16 +326,19 @@ impl Host {
         match (method, id) {
             ("winc/input", "prompt") => {
                 t.submitted = None;
+                // 粘贴带参数的指令或修改已有指令时，补全弹窗可能一直关闭。
+                let command_changed = Tab::command_token(&t.draft) != Tab::command_token(value);
                 let opening = t.command_cursor.is_none();
                 t.draft = value.into();
                 t.suffix = count(p, "caretByte")
                     .map(|n| n as usize)
                     .filter(|&i| value.is_char_boundary(i))
                     .map_or(0, |i| value.len() - i);
-                if t.search(&task.cwd) {
-                    if t.command_cursor.is_some() && (opening || value == "/") {
-                        r.activate(&key);
-                    }
+                let lookup_changed = t.search(&task.cwd);
+                if lookup_changed && t.command_cursor.is_some() && (opening || value == "/") {
+                    r.activate(&key);
+                }
+                if lookup_changed || command_changed {
                     self.render_composer(tab);
                 }
                 return;

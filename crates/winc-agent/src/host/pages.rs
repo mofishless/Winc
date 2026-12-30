@@ -1149,6 +1149,7 @@ impl Host {
                     ("type", s("input")),
                     ("id", s("prompt")),
                     ("pathChips", flag(true)),
+                    ("commandChip", t.command_chip(task).map_or(Json::Null, s)),
                     (
                         "keys",
                         if t.lookup.cursor.is_some() {
