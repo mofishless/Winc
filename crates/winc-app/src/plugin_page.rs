@@ -612,6 +612,8 @@ pub(crate) struct FieldSlot {
 pub(crate) struct FieldLines {
     /// 当前输入框以行内标签显示路径。
     pub path_chips: bool,
+    /// 当前输入框以行内标签显示图片引用。
+    pub image_chips: bool,
     /// 绘制字体。
     pub font: Font,
     /// 组字起点、光标位置和文字。

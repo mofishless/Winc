@@ -45,7 +45,7 @@ impl Tab {
             return r.persist_draft(&self.task, None);
         }
         let data = obj([
-            ("text", s(&self.draft)),
+            ("text", s(&without_image_chips(&self.draft))),
             ("queue", arr(self.queue.iter().map(|(_, v)| s(v)).collect())),
         ]);
         r.persist_draft(&self.task, Some(&data))
@@ -119,11 +119,77 @@ impl Tab {
         self.draft.push_str(&token);
     }
 
+    pub(super) fn append_image(&mut self, image: Json, caret: Option<usize>) {
+        let id = self.images.len() + 1;
+        let token = format!("[Image #{id}]");
+        if self.draft.chars().count() + token.chars().count() + 1 > 10_000 {
+            return;
+        }
+        let at = caret
+            .filter(|at| *at <= self.draft.len() && self.draft.is_char_boundary(*at))
+            .unwrap_or(self.draft.len());
+        let before_space = at > 0 && !self.draft[..at].ends_with(char::is_whitespace);
+        let after_space =
+            at < self.draft.len() && !self.draft[at..].starts_with(char::is_whitespace);
+        let insertion = if before_space && after_space {
+            format!(" {token} ")
+        } else if before_space {
+            format!(" {token}")
+        } else if after_space {
+            format!("{token} ")
+        } else {
+            token
+        };
+        self.draft.insert_str(at, &insertion);
+        self.images.push(Some(image));
+    }
+
+    pub(super) fn clear_images(&mut self) {
+        let mut draft = self.draft.clone();
+        for span in winc_config::plugin::image_chips(&draft)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            draft.replace_range(span, "");
+        }
+        self.draft = draft;
+        self.images.clear();
+    }
+
+    pub(super) fn prune_images(&mut self) {
+        let used = winc_config::plugin::image_chips(&self.draft)
+            .filter_map(|span| {
+                self.draft[span]
+                    .strip_prefix("[Image #")?
+                    .strip_suffix(']')?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for (i, image) in self.images.iter_mut().enumerate() {
+            if !used.contains(&(i + 1)) {
+                *image = None;
+            }
+        }
+    }
+
+    pub(super) fn has_images(&self) -> bool {
+        self.images.iter().any(Option::is_some)
+    }
+
     fn prompt(&self) -> String {
         let mut body = String::new();
         let mut start = 0;
-        for span in winc_config::plugin::path_chips(&self.draft) {
+        let mut spans: Vec<_> = winc_config::plugin::path_chips(&self.draft).collect();
+        spans.extend(winc_config::plugin::image_chips(&self.draft));
+        spans.sort_by_key(|span| span.start);
+        for span in spans {
             body.push_str(&self.draft[start..span.start]);
+            if self.draft[span.clone()].starts_with("[Image #") {
+                start = span.end;
+                continue;
+            }
             // 引用紧接后文时保留引号，避免把后面的文字并入路径。
             if span.end < self.draft.len()
                 && !self.draft[span.end..].starts_with(char::is_whitespace)
@@ -137,11 +203,24 @@ impl Tab {
             start = span.end;
         }
         body.push_str(&self.draft[start..]);
-        if !self.images.is_empty() {
-            body.push_str(&format!(" [📎 × {}]", self.images.len()));
+        let count = self.images.iter().filter(|image| image.is_some()).count();
+        if count > 0 {
+            body.push_str(&format!(" [📎 × {count}]"));
         }
         body
     }
+}
+
+fn without_image_chips(text: &str) -> String {
+    let mut result = text.to_owned();
+    for span in winc_config::plugin::image_chips(text)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        result.replace_range(span, "");
+    }
+    result
 }
 
 impl Host {
@@ -202,8 +281,11 @@ impl Host {
             return false;
         }
         let baseline = review::Baseline::capture(task);
-        if with_images && !t.images.is_empty() {
-            r.attach(&t.task, t.images.clone());
+        if with_images {
+            let images = t.images.iter().flatten().cloned().collect::<Vec<_>>();
+            if !images.is_empty() {
+                r.attach(&t.task, images);
+            }
         }
         if r.prompt(&t.task, body).is_err()
             || r.task(&t.task)
@@ -241,7 +323,7 @@ impl Host {
         }
         let queue = task.turn.is_some() || !t.queue.is_empty();
         if queue {
-            if t.queue.len() >= 10 || (!edit && !t.images.is_empty()) {
+            if t.queue.len() >= 10 || (!edit && t.has_images()) {
                 self.notify(self.tr(
                     "最多排队 10 条文字消息，图片请在空闲时发送",
                     "Queue up to 10 text messages. Send images when idle.",

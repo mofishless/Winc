@@ -73,12 +73,17 @@ impl App {
                     }
                 }
                 for (mime, data) in paste.images {
+                    let caret_byte = self
+                        .focused_page_field()
+                        .filter(|input| input.id == id)
+                        .map_or(0, |input| input.field.caret());
                     deliver(
                         self,
                         PageEvent::Paste {
                             id: id.to_owned(),
                             mime,
                             data: Arc::new(data),
+                            caret_byte,
                         },
                     );
                 }

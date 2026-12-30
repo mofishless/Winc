@@ -68,7 +68,9 @@ struct Tab {
     /// 刚复制过的消息按钮，正显示着对勾。
     copied: Option<Copied>,
     save_at: Option<std::time::Instant>,
-    images: Vec<Json>,
+    images: Vec<Option<Json>>,
+    /// 预览输入框中当前选中的标签。
+    preview: Option<Json>,
     auto: bool,
     previous: Vec<Json>,
     title: String,

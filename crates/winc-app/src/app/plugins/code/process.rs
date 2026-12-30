@@ -1086,6 +1086,11 @@ impl App {
             }
             Ok(None) => {}
         }
+        if winc_backend::fs::is_dir(&path) {
+            self.reveal_path(&path);
+            self.request_redraw();
+            return;
+        }
         if !self.may_be_file(&path) {
             let shown = place::shown(&path);
             let text = t!("plugin-log-code-not-file", target = shown);

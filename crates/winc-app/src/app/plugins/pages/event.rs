@@ -63,6 +63,17 @@ pub(crate) enum PageEvent {
         mime: &'static str,
         /// 图片内容。
         data: Arc<Vec<u8>>,
+        /// 粘贴发生时的光标字节位置。
+        caret_byte: usize,
+    },
+    /// 用户点击了输入框中的路径或图片标签。
+    Chip {
+        /// 输入框标识。
+        id: String,
+        /// 标签在输入框文字中的原始形式。
+        value: String,
+        /// 是否为双击。
+        double: bool,
     },
     /// 用户在输入框 `id` 中按下了它声明的按键 `key`。
     Key {

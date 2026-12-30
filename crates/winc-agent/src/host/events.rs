@@ -25,6 +25,115 @@ impl Host {
     fn open_file(&mut self, path: PathBuf) {
         self.send("winc/openFile", obj([("path", s(path.to_string_lossy()))]));
     }
+
+    fn open_file_text(&mut self, path: PathBuf) {
+        self.send(
+            "winc/openFile",
+            obj([("path", s(path.to_string_lossy())), ("view", s("text"))]),
+        );
+    }
+
+    fn chip_path(task: &Task, value: &str) -> Option<PathBuf> {
+        let path = value.strip_prefix("@\"")?.strip_suffix('"')?;
+        Some(task.cwd.join(path))
+    }
+
+    fn file_preview(path: &Path) -> Option<Json> {
+        if std::fs::metadata(path).ok()?.is_dir() {
+            return Some(obj([
+                ("type", s("text")),
+                ("text", s("Folder preview is unavailable.")),
+                ("muted", flag(true)),
+            ]));
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        let text = text.chars().take(32_000).collect::<String>();
+        let fence_len = text
+            .lines()
+            .map(|line| line.chars().take_while(|c| *c == '`').count())
+            .max()
+            .unwrap_or(0)
+            .max(2)
+            + 1;
+        let fence = "`".repeat(fence_len);
+        let language = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default();
+        Some(obj([
+            ("type", s("box")),
+            (
+                "children",
+                arr(vec![
+                    obj([
+                        ("type", s("text")),
+                        (
+                            "text",
+                            s(path.file_name().unwrap_or_default().to_string_lossy()),
+                        ),
+                    ]),
+                    obj([
+                        ("type", s("markdown")),
+                        ("source", s(format!("{fence}{language}\n{text}\n{fence}"))),
+                    ]),
+                ]),
+            ),
+        ]))
+    }
+
+    fn chip(&mut self, tab: u64, value: &str, double: bool) {
+        let Some(t) = self.tabs.get(&tab) else {
+            return;
+        };
+        let Some(task) = self.runner.as_ref().and_then(|r| r.task(&t.task)) else {
+            return;
+        };
+        if let Some(path) = Self::chip_path(task, value) {
+            if double {
+                self.open_file_text(path);
+            } else if let Some(preview) = Self::file_preview(&path) {
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.preview = Some(preview);
+                }
+                self.render_composer(tab);
+            }
+            return;
+        }
+        let Some(id) = value
+            .strip_prefix("[Image #")
+            .and_then(|id| id.strip_suffix(']'))
+            .and_then(|id| id.parse::<usize>().ok())
+        else {
+            return;
+        };
+        if double {
+            return;
+        }
+        let Some(Some(image)) = t.images.get(id.saturating_sub(1)) else {
+            return;
+        };
+        let mime = text(image, "mimeType").unwrap_or_default().to_owned();
+        let data = text(image, "data").unwrap_or_default().to_owned();
+        if let Some(t) = self.tabs.get_mut(&tab) {
+            t.preview = Some(obj([
+                ("type", s("box")),
+                (
+                    "children",
+                    arr(vec![
+                        obj([("type", s("text")), ("text", s(value))]),
+                        obj([
+                            ("type", s("image")),
+                            ("mime", s(mime)),
+                            ("data", s(data)),
+                            ("alt", s(value)),
+                        ]),
+                    ]),
+                ),
+            ]));
+        }
+        self.render_composer(tab);
+    }
     pub(super) fn create(&mut self, draft: String) {
         let Some(r) = &mut self.runner else {
             self.notify(self.tr("请先打开本机文件夹", "Open a local folder first"));
@@ -324,12 +433,29 @@ impl Host {
         }
         let index = count(p, "value").map(|n| n as usize);
         match (method, id) {
+            ("winc/chip", "prompt") => {
+                self.chip(
+                    tab,
+                    value,
+                    p.get("double").and_then(Json::as_bool).unwrap_or(false),
+                );
+                return;
+            }
+            ("winc/click", "preview-close") => {
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.preview = None;
+                }
+                self.render_composer(tab);
+                return;
+            }
             ("winc/input", "prompt") => {
                 t.submitted = None;
                 // 粘贴带参数的指令或修改已有指令时，补全弹窗可能一直关闭。
                 let command_changed = Tab::command_token(&t.draft) != Tab::command_token(value);
                 let opening = t.command_cursor.is_none();
                 t.draft = value.into();
+                t.prune_images();
+                t.preview = None;
                 t.suffix = count(p, "caretByte")
                     .map(|n| n as usize)
                     .filter(|&i| value.is_char_boundary(i))
@@ -543,14 +669,29 @@ impl Host {
                 if let (Some(mime), Some(data)) = (text(p, "mime"), text(p, "data"))
                     && mime.starts_with("image/")
                 {
-                    t.images.push(obj([
-                        ("type", s("image")),
-                        ("mimeType", s(mime)),
-                        ("data", s(data)),
-                    ]));
+                    let old = t.draft.clone();
+                    t.append_image(
+                        obj([
+                            ("type", s("image")),
+                            ("mimeType", s(mime)),
+                            ("data", s(data)),
+                        ]),
+                        count(p, "caretByte").map(|n| n as usize),
+                    );
+                    t.changed();
+                    let new = t.draft.clone();
+                    self.replace_prompt(tab, old, new);
+                    self.render_composer(tab);
                 }
             }
-            ("winc/click", "clear") => t.images.clear(),
+            ("winc/click", "clear") => {
+                let old = t.draft.clone();
+                t.clear_images();
+                t.changed();
+                let new = t.draft.clone();
+                self.replace_prompt(tab, old, new);
+                self.render_composer(tab);
+            }
             ("winc/click", "send" | "enqueue") => {
                 // 编辑消息时，发送按钮发出的是修改后的那条消息。
                 let edit = t.edit.is_some();
@@ -571,11 +712,13 @@ impl Host {
                     return;
                 }
                 // 输入框收到 setInput 前连续按回车，只有第一次提交生效。
-                if t.submitted.as_deref() == Some(value) && t.images.is_empty() {
+                if t.submitted.as_deref() == Some(value) && !t.has_images() {
                     return;
                 }
                 t.draft = value.into();
+                t.prune_images();
                 t.suffix = 0;
+                t.preview = None;
                 t.changed();
                 self.submit(tab, false);
                 return;

@@ -791,7 +791,12 @@ impl App {
             Target::Tree(_) => self.click_tree(x, y),
             Target::Placeholder(action) => self.run_placeholder_action(action),
             Target::PluginPage(index) => {
-                self.click_page_button(index);
+                let clicks = self.click_count(x, y);
+                if clicks == 1 {
+                    self.click_page_button(index);
+                } else {
+                    self.click_page_button_with_clicks(index, clicks);
+                }
                 self.report_page_focus();
             }
             Target::Suggest(row) => self.accept_suggest(row),

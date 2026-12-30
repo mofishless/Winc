@@ -792,7 +792,12 @@ impl App {
                 }
                 self.code_send(plugin, "winc/drop", params);
             }
-            PageEvent::Paste { id, mime, data } => {
+            PageEvent::Paste {
+                id,
+                mime,
+                data,
+                caret_byte,
+            } => {
                 self.code_interacted(plugin);
                 let mut params = with_tab(&[("page", page), ("id", &id), ("mime", mime)]);
                 if let Some(process) = self
@@ -805,10 +810,19 @@ impl App {
                         if let Json::Object(fields) = &mut params {
                             let text = base64::encode(&data);
                             fields.insert("data".into(), Json::String(text));
+                            fields.insert("caretByte".into(), Json::Number(caret_byte as f64));
                         }
                         messages::notification("winc/paste", params)
                     });
                 }
+            }
+            PageEvent::Chip { id, value, double } => {
+                self.code_interacted(plugin);
+                let mut params = with_tab(&[("page", page), ("id", &id), ("value", &value)]);
+                if let Json::Object(fields) = &mut params {
+                    fields.insert("double".into(), Json::Bool(double));
+                }
+                self.code_send(plugin, "winc/chip", params);
             }
             PageEvent::Key { id, key } => {
                 if key != "escape" {

@@ -131,6 +131,25 @@ fn chip(id: &str, t: &str, tip: &str) -> Json {
 fn muted(t: &str) -> Json {
     obj([("type", s("text")), ("text", s(t)), ("muted", flag(true))])
 }
+fn chip_preview(node: Json) -> Json {
+    obj([
+        ("type", s("box")),
+        ("id", s("chip-preview")),
+        ("style", s("surface")),
+        ("maxHeight", num(320.)),
+        (
+            "children",
+            arr(vec![
+                toolbar(vec![
+                    muted("Preview"),
+                    spacer(),
+                    plain_button("preview-close", "×"),
+                ]),
+                node,
+            ]),
+        ),
+    ])
+}
 fn spacer() -> Json {
     obj([("type", s("box"))])
 }
@@ -1169,6 +1188,7 @@ impl Host {
                     ("minLines", num(if fresh { 3. } else { 2. })),
                     ("submit", s("enter")),
                     ("images", flag(true)),
+                    ("imageChips", flag(true)),
                     ("focus", flag(t.refocus)),
                     (
                         "placeholder",
@@ -1197,17 +1217,20 @@ impl Host {
                 {
                     controls.push(self.command_popup(&commands, cursor, t, fresh, task, loading));
                 }
-                if !t.images.is_empty() {
+                if t.has_images() {
                     controls.push(btn(
                         "clear",
                         &format!(
                             "{} × {}",
                             self.tr("移除图片", "Remove images"),
-                            t.images.len()
+                            t.images.iter().filter(|image| image.is_some()).count()
                         ),
                         false,
                     ));
                 }
+            }
+            if let Some(preview) = &t.preview {
+                controls.push(chip_preview(preview.clone()));
             }
             let mut bar = vec![];
             let mut extra = vec![];

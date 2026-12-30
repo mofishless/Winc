@@ -173,6 +173,8 @@ pub struct TextField {
     masked: bool,
     /// 页面多行输入框可以把路径引用作为一个编辑单位。
     pub(crate) path_chips: bool,
+    /// 页面多行输入框可以把图片引用作为一个编辑单位。
+    pub(crate) image_chips: bool,
     /// 撤销栈，最近的一步在末尾。
     undo: Vec<Snapshot>,
     /// 重做栈，最近撤销的一步在末尾。
@@ -341,6 +343,8 @@ pub struct FieldView {
     pub area: Rect,
     /// 可见路径标签的移除按钮及其在正文中的字节范围。
     pub(crate) chip_buttons: Vec<(Rect, std::ops::Range<usize>)>,
+    /// 输入框内可交互标签的整体范围及其在正文中的字节范围。
+    pub(crate) chip_hits: Vec<(Rect, std::ops::Range<usize>)>,
     /// 文字起点的 x 坐标（逻辑像素），已减去横向滚动量。
     pub origin: f32,
     /// 横向滚动量（逻辑像素）；文字比输入框宽时，滚动使光标始终可见。
@@ -545,6 +549,7 @@ impl TextField {
             tabs: false,
             masked: false,
             path_chips: false,
+            image_chips: false,
         }
     }
 
@@ -722,7 +727,7 @@ impl TextField {
         FieldValue {
             text: self.snapshot(),
             deferred_only: false,
-            caret_byte: self.path_chips.then_some(self.caret),
+            caret_byte: (self.path_chips || self.image_chips).then_some(self.caret),
             alternatives: self
                 .alternatives
                 .iter()
@@ -964,9 +969,9 @@ impl TextField {
         while !self.text.is_char_boundary(pos) {
             pos -= 1;
         }
-        if self.path_chips
-            && let Some(span) = winc_config::plugin::path_chips(&self.text)
-                .find(|span| span.start < pos && pos < span.end)
+        if let Some(span) = self
+            .chip_ranges()
+            .find(|span| span.start < pos && pos < span.end)
         {
             pos = if pos < self.caret {
                 span.start
@@ -1226,13 +1231,26 @@ impl TextField {
     /// `pos` 总在字符边界上（由 [`Self::set_caret`] 保证），按字节切片不会 panic。
     fn boundary(&self, pos: usize, unit: Unit, forward: bool) -> usize {
         let target = self.text_boundary(pos, unit, forward);
-        if self.path_chips
-            && let Some(span) = winc_config::plugin::path_chips(&self.text)
-                .find(|span| span.start < target && target < span.end)
+        if let Some(span) = self
+            .chip_ranges()
+            .find(|span| span.start < target && target < span.end)
         {
             return if forward { span.end } else { span.start };
         }
         target
+    }
+
+    fn chip_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut ranges: Vec<_> = if self.path_chips {
+            winc_config::plugin::path_chips(&self.text).collect()
+        } else {
+            Vec::new()
+        };
+        if self.image_chips {
+            ranges.extend(winc_config::plugin::image_chips(&self.text));
+        }
+        ranges.sort_by_key(|range| range.start);
+        ranges.into_iter()
     }
 
     fn text_boundary(&self, pos: usize, unit: Unit, forward: bool) -> usize {

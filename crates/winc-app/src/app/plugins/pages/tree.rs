@@ -285,6 +285,8 @@ pub(crate) enum NodeKind {
         images: bool,
         /// 将带引号的路径引用显示成可删除的行内标签。
         path_chips: bool,
+        /// 将 `[Image #n]` 显示成可交互的行内标签。
+        image_chips: bool,
         /// 在输入开头高亮的完整指令，包含斜杠。
         command_chip: Option<Arc<str>>,
         /// 头一次出现在页面上时取得键盘焦点，页面当时正接收键盘才会发生。

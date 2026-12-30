@@ -2647,6 +2647,99 @@ fn inline_paths_keep_their_position_in_the_draft_and_prompt() {
 }
 
 #[test]
+fn pasted_images_are_chips_with_preview_and_attachment() {
+    let (mut h, fake, root) = conversing(true, |_| {});
+    end_turn(&mut h, &fake);
+    h.handle(
+        "winc/paste",
+        &obj([
+            ("tab", num(1.)),
+            ("page", s("task")),
+            ("id", s("prompt")),
+            ("mime", s("image/png")),
+            ("data", s("aGVsbG8=")),
+        ]),
+    );
+    assert_eq!(h.tabs[&1].draft, "[Image #1]");
+    let prompt = shown(&h)
+        .into_iter()
+        .find(|node| text(node, "id") == Some("prompt"))
+        .unwrap();
+    assert_eq!(prompt.get("imageChips"), Some(&Json::Bool(true)));
+    h.handle(
+        "winc/chip",
+        &obj([
+            ("tab", num(1.)),
+            ("page", s("task")),
+            ("id", s("prompt")),
+            ("value", s("[Image #1]")),
+            ("double", flag(false)),
+        ]),
+    );
+    assert!(
+        shown(&h)
+            .iter()
+            .any(|node| text(node, "id") == Some("chip-preview"))
+    );
+    h.handle("winc/click", &click("preview-close"));
+    assert!(
+        !shown(&h)
+            .iter()
+            .any(|node| text(node, "id") == Some("chip-preview"))
+    );
+    h.handle("winc/click", &click("send"));
+    let requests = fake.requests("session/prompt");
+    let prompt = requests.last().unwrap();
+    assert!(
+        list(&prompt.1, "prompt")
+            .iter()
+            .any(|node| text(node, "type") == Some("image"))
+    );
+    finish(h, &root);
+}
+
+#[test]
+fn path_chip_preview_and_double_click_open_text_editor() {
+    let (mut h, fake, root) = conversing(true, |_| {});
+    end_turn(&mut h, &fake);
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    input(&mut h, "prompt", r#"查看 @"Cargo.toml""#);
+    h.handle(
+        "winc/chip",
+        &obj([
+            ("tab", num(1.)),
+            ("page", s("task")),
+            ("id", s("prompt")),
+            ("value", s(r#"@"Cargo.toml""#)),
+            ("double", flag(false)),
+        ]),
+    );
+    assert!(
+        shown(&h)
+            .iter()
+            .any(|node| text(node, "id") == Some("chip-preview"))
+    );
+    h.out.clear();
+    h.handle(
+        "winc/chip",
+        &obj([
+            ("tab", num(1.)),
+            ("page", s("task")),
+            ("id", s("prompt")),
+            ("value", s(r#"@"Cargo.toml""#)),
+            ("double", flag(true)),
+        ]),
+    );
+    let open = h
+        .out
+        .iter()
+        .find(|message| text(message, "method") == Some("winc/openFile"))
+        .unwrap();
+    assert_eq!(text(open.get("params").unwrap(), "view"), Some("text"));
+    finish(h, &root);
+}
+
+#[test]
 fn slash_commands_follow_the_session_and_complete_before_submission() {
     let (mut h, fake, root) = conversing(true, |_| {});
     end_turn(&mut h, &fake);

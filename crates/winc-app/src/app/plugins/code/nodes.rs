@@ -498,6 +498,7 @@ fn kind(item: &Json, id: Option<&str>, reader: &mut Reader) -> Option<NodeKind> 
                 keys: InputKeys::default(),
                 images: false,
                 path_chips: false,
+                image_chips: false,
                 command_chip: None,
                 focus: false,
                 auto_width: false,
@@ -610,6 +611,7 @@ fn kind(item: &Json, id: Option<&str>, reader: &mut Reader) -> Option<NodeKind> 
                 keys: controls::input_keys(item)?,
                 images: flag(item, "images"),
                 path_chips: multiline && flag(item, "pathChips"),
+                image_chips: multiline && flag(item, "imageChips"),
                 command_chip: command
                     .strip_prefix('/')
                     .filter(|name| {

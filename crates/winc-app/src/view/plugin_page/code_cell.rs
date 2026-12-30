@@ -137,7 +137,10 @@ impl FieldPaint {
             .map_or(0, str::len);
         // 标签改变了显示宽度，不能用原始文字估算行数。
         let detail = detail.or_else(|| {
-            (command_end > 0 || field.path_chips && field.text().contains("@\"")).then_some(true)
+            (command_end > 0
+                || field.path_chips && field.text().contains("@\"")
+                || field.image_chips && field.text().contains("[Image #"))
+            .then_some(true)
         });
         let h = if let Some(complete) = detail {
             if !compatible {

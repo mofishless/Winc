@@ -1247,3 +1247,21 @@ pub fn path_chips(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + 
         }
     })
 }
+
+/// 多行输入框中的图片引用标签。标签只保存图片的编号，图片内容由宿主另行保管。
+pub fn image_chips(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let start = offset + text[offset..].find("[Image #")?;
+            let rest = &text[start + 8..];
+            let digits = rest.find(']')?;
+            let end = start + 8 + digits + 1;
+            let id = &text[start + 8..end - 1];
+            offset = end;
+            if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Some(start..end);
+            }
+        }
+    })
+}
