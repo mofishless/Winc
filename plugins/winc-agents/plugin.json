@@ -77,12 +77,16 @@
       }
     ],
     "keybindings": [
+      { "key": "ctrl+alt+i", "command": "main:winc.agents.focus" },
+      { "key": "ctrl+alt+u", "command": "main:winc.agents.effort" },
       {
         "key": "ctrl+alt+a",
         "command": "main:winc.agents.new"
       }
     ],
     "settings": [
+      { "key": "queueFirst", "title": "%queueFirst%", "type": "boolean", "default": false },
+      { "key": "promptSuggestions", "title": "%promptSuggestions%", "type": "boolean", "default": false },
       {
         "key": "defaultAgent",
         "title": "%defaultAgent%",

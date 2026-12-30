@@ -1940,10 +1940,23 @@ fn agent_composer_fixtures() {
             let rect = |id| agent_hit(&app, id).unwrap_or_else(|| panic!("{name}: {id}"));
             let button = rect(action);
             assert_eq!(button.right(), rect("prompt").right(), "{name}");
-            assert_eq!(button.y, rect("config-0").y, "{name}");
+            assert_eq!(button.y, rect("mode-2").y, "{name}");
+            assert_eq!(
+                agent_hit(&app, "config-0").is_some(),
+                width >= 480,
+                "{name}"
+            );
             if width >= 380 {
                 let usage = rect("usage");
-                assert_eq!(usage.right() + 4., button.x, "{name}");
+                assert_eq!(
+                    usage.right() + 4.,
+                    if action == "stop" {
+                        rect("enqueue").x
+                    } else {
+                        button.x
+                    },
+                    "{name}"
+                );
                 assert_eq!(usage.y + usage.h / 2., button.y + button.h / 2., "{name}");
             }
         }
@@ -2691,7 +2704,7 @@ fn agent_path_popup() {
     for (width, name, action) in [
         (310, "paths", "stop"),
         (940, "paths", "stop"),
-        (940, "new-paths", "archive"),
+        (940, "new-paths", "send"),
     ] {
         agent_page(
             &mut app,
@@ -2898,4 +2911,69 @@ fn agent_command_popup() {
             .any(|m| m.get("method") == Some(&text("winc/submit")))
     );
     delete_for_test(&root).unwrap();
+}
+
+#[test]
+#[ignore = "requires WINC_AGENT_FIXTURES from winc-agent"]
+fn agent_profile_fixtures() {
+    let dir = std::path::PathBuf::from(std::env::var_os("WINC_AGENT_FIXTURES").unwrap());
+    let (mut app, root) = page_app("profile-matrix");
+    for dark in [false, true] {
+        if dark {
+            app.apply_theme(winc_config::ThemeChoice::Dark);
+        }
+        for agent in ["claude", "codex", "opencode"] {
+            for width in [310, 390, 480, 940] {
+                for state in [
+                    "running",
+                    "menu",
+                    "waiting",
+                    "idle",
+                    "fresh",
+                    "failed",
+                    "archived",
+                    "readonly",
+                    "cancelling",
+                ] {
+                    let name = format!("{agent}-{state}-{width}");
+                    let nodes = Json::parse(
+                        &std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap(),
+                    )
+                    .unwrap();
+                    app.frame.renderer = Some(offscreen(&app, (width as f32 + 310., 740.), 1.));
+                    app.code_message(
+                        "acme.a",
+                        &notification(
+                            "winc/render",
+                            Json::object([
+                                ("page", text("main")),
+                                ("width", text("wide")),
+                                ("nodes", nodes),
+                            ]),
+                        ),
+                    );
+                    paint(&mut app);
+                    let hit = |id| agent_hit(&app, id).unwrap_or_else(|| panic!("{name}: {id}"));
+                    if !matches!(state, "readonly" | "archived") {
+                        let field = hit("prompt");
+                        if state == "running" {
+                            assert_eq!(hit("stop").right(), field.right(), "{name}");
+                            assert_eq!(hit("send").y, hit("stop").y, "{name}");
+                        }
+                        if state == "menu" {
+                            assert!(!app.hits.page_popovers.is_empty(), "{name}");
+                        }
+                        if state == "waiting" {
+                            hit("answer-fixture-0");
+                        }
+                    }
+                    if matches!(state, "menu" | "running" | "waiting") {
+                        shoot_if_asked(&mut app, &format!("{name}-{dark}"));
+                    }
+                }
+            }
+        }
+    }
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -1,4 +1,6 @@
 {
+  "queueFirst": "Queue first while running. Mod+Enter to steer or stop and send now",
+  "promptSuggestions": "Request prompt suggestions on reconnect (may increase model usage)",
   "name": "Agents",
   "description": "Run local coding agents in task tabs.",
   "selection": "Add Selection to New Agent Task",
