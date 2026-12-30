@@ -181,6 +181,30 @@ impl App {
                     }
                     (_, Some(page)) => {
                         let mut fields = targets::page_target(page);
+                        // 只给当前页面的所有者提供它本来就能访问的本地文档标识。
+                        if page.plugin == *plugin {
+                            let editors = self
+                                .editor
+                                .documents
+                                .iter()
+                                .filter(|d| text_document(d))
+                                .filter_map(|d| {
+                                    let path =
+                                        scope::path_visible(grants, roots, d.path.as_deref())?;
+                                    let (path, remote) = file_fields(Some(path));
+                                    if remote != Json::Null {
+                                        return None;
+                                    }
+                                    Some(Json::object([
+                                        ("path", path),
+                                        ("document", Json::Number(d.id.0 as f64)),
+                                        ("revision", Json::Number(d.revision as f64)),
+                                    ]))
+                                })
+                                .take(64)
+                                .collect();
+                            fields.insert("editors".into(), Json::Array(editors));
+                        }
                         fields.insert("document".into(), Json::Null);
                         if redact {
                             fields.insert("path".into(), Json::Null);

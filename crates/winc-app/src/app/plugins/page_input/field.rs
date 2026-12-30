@@ -355,6 +355,12 @@ impl App {
             _ if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() => {
                 return false;
             }
+            (Key::Character(value), false)
+                if value.len() == 1 && ("1"..="9").contains(&value.as_str()) =>
+            {
+                super::super::pages::controls::InputKeys::NAMES
+                    [5 + usize::from(value.as_bytes()[0] - b'0')]
+            }
             (Key::Named(NamedKey::ArrowUp), false) => "up",
             (Key::Named(NamedKey::ArrowDown), false) => "down",
             (Key::Named(NamedKey::Tab), false) => "tab",

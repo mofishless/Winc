@@ -832,6 +832,11 @@ impl App {
                 self.code_send(plugin, "winc/key", params);
             }
             PageEvent::Input { id, value } | PageEvent::Submit { id, value } => {
+                let modified = if cfg!(target_os = "macos") {
+                    self.pointer.modifiers.super_key()
+                } else {
+                    self.pointer.modifiers.control_key()
+                };
                 let method = if submit {
                     self.code_interacted(plugin);
                     "winc/submit"
@@ -839,6 +844,12 @@ impl App {
                     "winc/input"
                 };
                 let mut params = with_tab(&[("page", page), ("id", &id)]);
+                if submit
+                    && modified
+                    && let Json::Object(fields) = &mut params
+                {
+                    fields.insert("mod".into(), Json::Bool(true));
+                }
                 if let Some(process) = self
                     .plugins
                     .as_mut()

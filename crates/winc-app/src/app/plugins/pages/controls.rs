@@ -40,12 +40,27 @@ pub(crate) enum InputKind {
 
 /// 输入框声明由插件自行处理的按键，按 [`InputKeys::NAMES`] 的顺序逐位保存。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(crate) struct InputKeys(u8);
+pub(crate) struct InputKeys(u16);
 
 impl InputKeys {
     /// 可以声明的按键名。
-    pub(crate) const NAMES: [&'static str; 6] =
-        ["up", "down", "tab", "shift+tab", "enter", "escape"];
+    pub(crate) const NAMES: [&'static str; 15] = [
+        "up",
+        "down",
+        "tab",
+        "shift+tab",
+        "enter",
+        "escape",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+    ];
 
     /// 读取按键名列表，含未知的名称时为 `None`，重复的名称只算一次。
     pub(crate) fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Self> {

@@ -417,7 +417,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                     "tab id item url version view snapshot position",
                 ),
                 ("winc/activate", "page tab id version"),
-                ("winc/submit", "tab version caretByte"),
+                ("winc/submit", "tab version caretByte mod"),
                 ("winc/key", "page tab id key"),
                 ("winc/paste", "page tab id mime data"),
                 ("winc/drop", "page tab id paths"),
