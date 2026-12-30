@@ -148,6 +148,10 @@ impl Timeline {
         &self.entries
     }
 
+    pub(crate) fn tool_index(&self, id: &str) -> Option<usize> {
+        self.tools.get(id).copied()
+    }
+
     pub(crate) fn reply_index(&self) -> Option<usize> {
         self.agent
     }
@@ -164,6 +168,12 @@ impl Timeline {
         self.entries.iter().enumerate().filter_map(|(at, entry)| {
             matches!(entry, Entry::Ask(ask) if ask.outcome.is_none()).then_some(at)
         })
+    }
+
+    /// 追加指引不重置当前轮的工具、计划与消息索引。
+    pub(crate) fn steer(&mut self, text: String, at: u64) {
+        self.close();
+        self.entries.push(Entry::User { text, at });
     }
 
     /// 记下用户发出的一条消息，开始一轮。
@@ -186,7 +196,7 @@ impl Timeline {
                 {
                     return false;
                 }
-                self.user(text.clone(), 0);
+                self.steer(text.clone(), 0);
             }
             Update::Agent { text, message } => {
                 let named = message
@@ -267,7 +277,12 @@ impl Timeline {
                     *plan = entries.clone();
                 }
             }
-            Update::Config(_) | Update::Commands(_) | Update::Usage { .. } => return false,
+            Update::Mode(_)
+            | Update::Suggestion(_)
+            | Update::Activity { .. }
+            | Update::Config(_)
+            | Update::Commands(_)
+            | Update::Usage { .. } => return false,
         }
         false
     }

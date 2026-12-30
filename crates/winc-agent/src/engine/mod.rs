@@ -87,7 +87,8 @@ impl Launcher for Process {
         let mut command = std::process::Command::new(program);
         command.args(args).current_dir(cwd);
         // 经看护进程启动：winc-agent 被强行结束时，agent 跟着结束。
-        #[cfg(unix)]
+        // 单元测试的 current_exe 是 libtest，没有 supervise 子命令。
+        #[cfg(all(unix, not(test)))]
         let command = crate::supervise::watched(command, std::process::id());
         let link = PeerLink::spawn(command, move || wake())
             .map_err(|error| (Fail::Launch, error.to_string()))?;
@@ -102,6 +103,14 @@ pub enum Signal {
     Task(String),
     /// 只有一条既有回复追加了文字。
     Reply(String, usize),
+    /// 指引是否被接收。
+    Steered(String, String, bool),
+    /// 设置失败。
+    ConfigFailed(String),
+    /// 工具内容更新，按时间线下标替换。
+    Tool(String, usize),
+    /// 用量变动。
+    Usage(String),
     /// 任务列表变了。
     List,
     /// 需要用户留意：任务号与事情的种类。
@@ -162,8 +171,12 @@ enum Waiting {
     Fork,
     /// `session/prompt`，应答时一轮结束。
     Prompt,
-    /// 设置配置选项，结果不用处理。
-    Config,
+    Config {
+        key: String,
+        value: String,
+        previous: Option<String>,
+    },
+    Steer(String),
 }
 
 /// 一个任务的连接与它的进行情况。
@@ -185,10 +198,12 @@ struct Live {
     launched: Instant,
     /// 发出取消的时刻。
     cancel_at: Option<Instant>,
+    /// 配置与追加请求需有明确答复，超时后断开，避免使用未经确认的设置。
+    action_at: Option<Instant>,
     /// 只回收可恢复的会话。
     resumable: bool,
-    /// agent 是否支持分叉会话。
-    fork_session: bool,
+    /// 初始化握手结果。
+    capabilities: crate::acp::Capabilities,
     /// 空闲开始的时刻；一轮进行中为 `None`。
     idle_since: Option<Instant>,
     /// 最早的未保存改动；没有时为 `None`。
@@ -206,9 +221,10 @@ impl Live {
             command_deadline: None,
             replay_prompt: None,
             launched: Instant::now(),
+            action_at: None,
             cancel_at: None,
             resumable: false,
-            fork_session: false,
+            capabilities: Default::default(),
             idle_since: None,
             unsaved: None,
         }
@@ -229,7 +245,10 @@ pub struct Runner {
     /// 这个窗口里开着标签的任务。
     opened: BTreeSet<String>,
     dirty: BTreeSet<String>,
+    pub(crate) suggestions: bool,
     replies: BTreeMap<String, usize>,
+    tools: BTreeSet<(String, usize)>,
+    usages: BTreeSet<String>,
     list_dirty: bool,
     signals: VecDeque<Signal>,
     /// 进行中的改动统计。
@@ -260,7 +279,10 @@ impl Runner {
             claims: BTreeMap::new(),
             opened: BTreeSet::new(),
             dirty: BTreeSet::new(),
+            suggestions: false,
             replies: BTreeMap::new(),
+            tools: BTreeSet::new(),
+            usages: BTreeSet::new(),
             list_dirty: false,
             signals: VecDeque::new(),
             stats: Vec::new(),
@@ -382,7 +404,7 @@ impl Runner {
             return Err(ForkError::Busy);
         }
         let session = source.session.as_ref().ok_or(ForkError::Unsupported)?;
-        if !session.fork {
+        if !session.capabilities.fork {
             return Err(ForkError::Unsupported);
         }
         let entries = source.timeline.entries();
@@ -453,6 +475,30 @@ impl Runner {
             .is_some_and(|live| drive::settling(live) || live.command_deadline.is_some())
     }
 
+    pub(crate) fn configuring(&self, id: &str) -> bool {
+        self.links.get(id).is_some_and(|l| {
+            l.waiting
+                .iter()
+                .any(|(_, w)| matches!(w, Waiting::Config { .. }))
+        })
+    }
+    pub(crate) fn can_refresh(&self, id: &str) -> bool {
+        self.task(id).is_some_and(|t| {
+            !t.archived
+                && !t.elsewhere
+                && t.turn.is_none()
+                && (t.timeline.entries().is_empty()
+                    || self.links.get(id).is_none_or(|l| l.resumable))
+        }) && !self.connecting(id)
+            && !self.configuring(id)
+    }
+    pub(crate) fn refresh_models(&mut self, id: &str) {
+        if self.can_refresh(id) {
+            self.drop_link(id);
+            self.activate(id);
+        }
+    }
+
     /// 更换任务使用的 agent 或工作目录。
     ///
     /// ACP 没有跨 agent 迁移会话的通用接口。已有对话会保留在本地时间线里，
@@ -489,6 +535,8 @@ impl Runner {
                 task.restart_at = had_history.then_some(task.timeline.entries().len());
                 task.usage = None;
                 task.commands.clear();
+                task.activities.clear();
+                task.suggestion.clear();
                 task.state = State::Ready;
                 true
             }
@@ -531,7 +579,7 @@ impl Runner {
         next.usage = None;
         next.commands.clear();
         if let Some(session) = &mut next.session {
-            session.fork = false;
+            session.capabilities.fork = false;
         }
         if self.store.save(&next).is_err() {
             return false;
@@ -621,6 +669,16 @@ impl Runner {
                 signals.push(Signal::Reply(id, index));
             }
         }
+        for (id, index) in std::mem::take(&mut self.tools) {
+            if !self.dirty.contains(&id) {
+                signals.push(Signal::Tool(id, index));
+            }
+        }
+        for id in std::mem::take(&mut self.usages) {
+            if !self.dirty.contains(&id) {
+                signals.push(Signal::Usage(id));
+            }
+        }
         self.dirty.clear();
         signals
     }
@@ -651,7 +709,11 @@ impl Runner {
                 live.command_deadline = None;
                 self.dirty.insert(id.clone());
             }
-            if drive::settling(live) && now.duration_since(live.launched) >= self.timing.startup {
+            if (drive::settling(live) && now.duration_since(live.launched) >= self.timing.startup)
+                || live
+                    .action_at
+                    .is_some_and(|at| now.duration_since(at) >= self.timing.startup)
+            {
                 timeouts.push(id.clone());
             } else if live
                 .cancel_at

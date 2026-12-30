@@ -220,7 +220,7 @@ impl Host {
         }
     }
     /// 只换掉页面上的一个节点，同步本地渲染快照，使下一次完整刷新仍可比较。
-    fn replace(&mut self, tab: u64, id: &str, node: Json) {
+    pub(super) fn replace(&mut self, tab: u64, id: &str, node: Json) {
         let Some(slot) = self
             .tabs
             .get_mut(&tab)
@@ -277,6 +277,38 @@ impl Host {
         let id = text(p, "id").unwrap_or_default();
         let value = text(p, "value").unwrap_or_default();
         let page = text(p, "page").unwrap_or_default();
+        if method == "winc/action"
+            && let Some(active) = self.active
+            && let Some(t) = self.tabs.get(&active)
+        {
+            match text(p, "action") {
+                Some("focus") => {
+                    self.focus_prompt(active);
+                    return;
+                }
+                Some("effort") => {
+                    if let Some(r) = &mut self.runner
+                        && let Some(task) = r.task(&t.task)
+                        && let Some(o) = task.session.as_ref().and_then(|s| {
+                            s.options.iter().find(|o| {
+                                o.semantic() == crate::agent_ui::ConfigSemantic::Effort
+                                    && !o.values.is_empty()
+                            })
+                        })
+                    {
+                        let i = o
+                            .values
+                            .iter()
+                            .position(|v| Some(&v.value) == o.current.as_ref())
+                            .map_or(0, |i| (i + 1) % o.values.len());
+                        let (id, value) = (o.id.clone(), o.values[i].value.clone());
+                        r.choose(&t.task, &id, &value);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if method == "winc/action" && text(p, "action") == Some("new") {
             self.create(String::new());
             return;
@@ -287,10 +319,40 @@ impl Host {
         }
         if method == "winc/activeEditorChanged" {
             let next = (page == "task" && text(p, "plugin") == Some(PLUGIN)).then_some(tab);
+            if next.is_some() {
+                self.symbols.clear();
+                self.symbols_pending.clear();
+                self.editors.clear();
+                for e in list(p, "editors").iter().take(64) {
+                    let Some(path) =
+                        text(e, "path").filter(|p| Path::new(p).starts_with(&self.root))
+                    else {
+                        continue;
+                    };
+                    self.editors.push(path.into());
+                    if self.symbols_pending.len() < 8
+                        && let (Some(doc), Some(rev)) = (e.get("document"), e.get("revision"))
+                    {
+                        self.request(
+                            "winc/getSymbols",
+                            obj([("document", doc.clone()), ("revision", rev.clone())]),
+                        );
+                        self.symbols_pending.insert(self.next, path.into());
+                    }
+                }
+            }
+            self.visibility_known = true;
             if self.active != next {
                 // 离开任务时立即写入，不能依赖下一次定时保存。
                 self.flush_drafts(true);
                 self.active = next;
+                if let Some(tab) = next
+                    && let Some(t) = self.tabs.get_mut(&tab)
+                    && t.hidden_revision > 0
+                {
+                    t.hidden_revision = 0;
+                    self.render(tab);
+                }
             }
             return;
         }
@@ -357,6 +419,7 @@ impl Host {
                     r.draft(key),
                     count(p, "width").unwrap_or(520),
                 );
+                t.queue_first = self.queue_first;
                 t.height = count(p, "height");
                 self.tabs.insert(tab, t);
                 self.render(tab);
@@ -449,9 +512,14 @@ impl Host {
                 return;
             }
             ("winc/input", "prompt") => {
+                t.history_cursor = None;
                 t.submitted = None;
                 // 粘贴带参数的指令或修改已有指令时，补全弹窗可能一直关闭。
-                let command_changed = Tab::command_token(&t.draft) != Tab::command_token(value);
+                let command_changed = t.draft.contains('\n') != value.contains('\n')
+                    || Path::new(value.trim()).is_absolute()
+                    || Path::new(t.draft.trim()).is_absolute()
+                    || t.draft.is_empty() != value.is_empty()
+                    || Tab::command_token(&t.draft) != Tab::command_token(value);
                 let opening = t.command_cursor.is_none();
                 t.draft = value.into();
                 t.prune_images();
@@ -461,12 +529,79 @@ impl Host {
                     .filter(|&i| value.is_char_boundary(i))
                     .map_or(0, |i| value.len() - i);
                 let lookup_changed = t.search(&task.cwd);
+                if !t.arguments(task).is_empty() {
+                    t.command_cursor = Some(0);
+                }
+                let lookup_changed =
+                    lookup_changed || t.command_cursor.is_some() || value.starts_with('/');
                 if lookup_changed && t.command_cursor.is_some() && (opening || value == "/") {
                     r.activate(&key);
                 }
                 if lookup_changed || command_changed {
                     self.render_composer(tab);
                 }
+                return;
+            }
+            ("winc/key", _) if id.starts_with("approve-") => {
+                let token = &id["approve-".len()..];
+                if let Some(i) = text(p, "key")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .and_then(|i| i.checked_sub(1))
+                    && r.answer(&key, token, Some(i))
+                {
+                    t.refocus = true;
+                }
+            }
+            ("winc/key", "prompt") if t.lookup.cursor.is_none() && t.command_cursor.is_none() => {
+                let k = text(p, "key").unwrap_or_default();
+                if k == "escape" {
+                    t.mode_open = None;
+                    t.options_open = false;
+                    self.render_composer(tab);
+                    return;
+                }
+                let new = if k == "tab" && t.draft.is_empty() && !task.suggestion.is_empty() {
+                    task.suggestion.clone()
+                } else if matches!(k, "up" | "down")
+                    && (t.draft.is_empty() || t.history_cursor.is_some())
+                {
+                    let n = t.history_cursor.unwrap_or(0);
+                    let next = if k == "up" {
+                        n + 1
+                    } else {
+                        n.saturating_sub(1)
+                    };
+                    let body = if next == 0 {
+                        String::new()
+                    } else {
+                        let Some(v) = task
+                            .timeline
+                            .entries()
+                            .iter()
+                            .rev()
+                            .filter_map(|e| match e {
+                                Entry::User { text, .. } if text.chars().count() <= 10000 => {
+                                    Some(text)
+                                }
+                                _ => None,
+                            })
+                            .nth(next - 1)
+                        else {
+                            return;
+                        };
+                        v.clone()
+                    };
+                    t.history_cursor = (next > 0).then_some(next);
+                    body
+                } else {
+                    return;
+                };
+                let old = std::mem::replace(&mut t.draft, new.clone());
+                t.suffix = 0;
+                t.submitted = None;
+                t.changed();
+                self.replace_prompt(tab, old, new);
+                self.render_composer(tab);
                 return;
             }
             ("winc/key", "prompt") if t.command_cursor.is_some() => {
@@ -647,8 +782,52 @@ impl Host {
                 if let Some((_, v)) = &mut t.edit {
                     *v = value.into();
                 }
-                self.submit(tab, true);
+                self.submit(
+                    tab,
+                    true,
+                    p.get("mod").and_then(Json::as_bool) == Some(true),
+                );
                 return;
+            }
+            ("winc/click", "refresh-models") => {
+                t.options_open = false;
+                r.refresh_models(&key);
+            }
+            ("winc/click", _) if id.starts_with("queue-edit-") => {
+                if !t.draft.is_empty() || t.edit.is_some() {
+                    self.notify(self.tr("请先保存或发送当前输入", "Save or send your draft first"));
+                    return;
+                }
+                if let Some(i) = t.queue.iter().position(|(k, _)| k == &id[11..])
+                    && t.queue[i].1.chars().count() <= 10000
+                {
+                    let (_, body) = t.queue.remove(i).unwrap();
+                    t.draft = body.clone();
+                    t.refocus = true;
+                    t.submitted = None;
+                    t.suffix = 0;
+                    t.paused = !t.queue.is_empty();
+                    t.changed();
+                    self.replace_prompt(tab, String::new(), body);
+                    self.flush_drafts(true);
+                }
+            }
+            ("winc/click", _) if id.starts_with("queue-now-") => {
+                if task.timeline.pending() || task.state == State::Cancelling {
+                    return;
+                }
+                if let Some(i) = t.queue.iter().position(|(k, _)| k == &id[10..]) {
+                    let msg = t.queue.remove(i).unwrap();
+                    t.immediate = Some(msg.0.clone());
+                    t.queue.push_front(msg);
+                    t.changed();
+                    if task.turn.is_some() {
+                        r.cancel(&key);
+                    } else {
+                        self.advance(tab, true);
+                    }
+                    self.flush_drafts(true);
+                }
             }
             ("winc/click", "resume-queue") => {
                 self.advance(tab, true);
@@ -664,9 +843,40 @@ impl Host {
                 t.changed();
                 self.flush_drafts(true);
             }
-            ("winc/click", "options") => t.options_open = !t.options_open,
+            ("winc/click", "mode-close") => t.mode_open = None,
+            ("winc/click", _) if id.starts_with("mode-") => {
+                let i = number(id, "mode-");
+                t.options_open = false;
+                t.mode_open = if t.mode_open == i { None } else { i };
+            }
+            ("winc/click", _) if id.starts_with("pick-") => {
+                if let Some((_, i, j)) = indices(id)
+                    && t.mode_open == Some(i)
+                    && let Some(o) = task.session.as_ref().and_then(|s| s.options.get(i))
+                    && let Some(v) = o.values.get(j)
+                {
+                    let (name, val) = (o.id.clone(), v.value.clone());
+                    t.auto = false;
+                    t.mode_open = None;
+                    r.choose(&key, &name, &val);
+                }
+            }
+            ("winc/click", "options") => {
+                t.mode_open = None;
+                t.options_open = !t.options_open;
+            }
             ("winc/click", "options-close") => t.options_open = false,
             ("winc/paste", "prompt") => {
+                if !task.capabilities().images
+                    || t.images.iter().flatten().count() >= 8
+                    || text(p, "data").is_some_and(|v| v.len() > 12 * 1024 * 1024)
+                {
+                    self.notify(self.tr(
+                        "会话不支持图片或已超过附件限制",
+                        "Images unsupported or attachment limit reached",
+                    ));
+                    return;
+                }
                 if let (Some(mime), Some(data)) = (text(p, "mime"), text(p, "data"))
                     && mime.starts_with("image/")
                 {
@@ -685,6 +895,27 @@ impl Host {
                     self.render_composer(tab);
                 }
             }
+            ("winc/click", "fence" | "paste-path") if !t.has_images() && t.edit.is_none() => {
+                let old = t.draft.clone();
+                if id == "fence" && !old.contains("```") && old.chars().count() <= 9992 {
+                    t.draft = format!("```\n{old}\n```");
+                } else if id == "paste-path" && Path::new(old.trim()).is_absolute() {
+                    t.draft.clear();
+                    t.append_path(&paths::relative(old.trim(), &task.cwd));
+                    if t.draft.is_empty() {
+                        t.draft = old;
+                        return;
+                    }
+                } else {
+                    return;
+                }
+                t.suffix = 0;
+                t.search(&task.cwd);
+                let new = t.draft.clone();
+                self.replace_prompt(tab, old, new);
+                self.render_composer(tab);
+                return;
+            }
             ("winc/click", "clear") => {
                 let old = t.draft.clone();
                 t.clear_images();
@@ -693,10 +924,10 @@ impl Host {
                 self.replace_prompt(tab, old, new);
                 self.render_composer(tab);
             }
-            ("winc/click", "send" | "enqueue") => {
+            ("winc/click", "send" | "enqueue" | "alternate") => {
                 // 编辑消息时，发送按钮发出的是修改后的那条消息。
                 let edit = t.edit.is_some();
-                self.submit(tab, edit);
+                self.submit(tab, edit, id == "alternate");
                 return;
             }
             ("winc/submit", "prompt") => {
@@ -721,7 +952,11 @@ impl Host {
                 t.suffix = 0;
                 t.preview = None;
                 t.changed();
-                self.submit(tab, false);
+                self.submit(
+                    tab,
+                    false,
+                    p.get("mod").and_then(Json::as_bool) == Some(true),
+                );
                 return;
             }
             ("winc/click", "usage") => {
@@ -740,16 +975,25 @@ impl Host {
                 return;
             }
             ("winc/click", "stop") => {
+                t.immediate = None;
                 t.paused = !t.queue.is_empty();
                 r.cancel(&key);
             }
             ("winc/change", "approval") => {
-                t.auto = index == Some(1);
+                t.auto = index == Some(1)
+                    && !task.session.as_ref().is_some_and(|s| {
+                        s.options
+                            .iter()
+                            .any(|o| o.semantic() == crate::agent_ui::ConfigSemantic::Approval)
+                    });
             }
             ("winc/change", "agent") => {
                 if let Some(a) = index.and_then(|i| self.available.get(i)) {
                     let cwd = task.cwd.clone();
                     if r.prepare(&key, a.id, &cwd) {
+                        t.auto = false;
+                        t.mode_open = None;
+                        t.options_open = false;
                         t.command_cursor = t.command_cursor.map(|_| 0);
                     }
                 }
@@ -758,6 +1002,8 @@ impl Host {
                 if let Some(place) = index.and_then(|i| self.places.get(i)) {
                     let agent = task.agent.clone();
                     if r.prepare(&key, &agent, &place.path) {
+                        t.auto = false;
+                        t.mode_open = None;
                         let old = t.draft.clone();
                         for span in winc_config::plugin::path_chips(&old)
                             .collect::<Vec<_>>()
@@ -812,7 +1058,20 @@ impl Host {
                 if let Some((token, choice)) =
                     id.strip_prefix("answer-").and_then(|a| a.rsplit_once('-'))
                 {
-                    r.answer(&key, token, choice.parse().ok());
+                    let option = match choice {
+                        "stop" | "cancel" => None,
+                        other => {
+                            let Ok(i) = other.parse() else { return };
+                            Some(i)
+                        }
+                    };
+                    if r.answer(&key, token, option) {
+                        t.refocus = true;
+                        if choice == "stop" {
+                            t.paused = !t.queue.is_empty();
+                            r.cancel(&key);
+                        }
+                    }
                 } else if let Some(i) = number(id, "review-")
                     && let Some(file) = task.changes.as_ref().and_then(|c| c.files.get(i))
                 {
@@ -913,7 +1172,8 @@ impl Host {
             return;
         };
         let commands = t.commands(task);
-        let count = commands.len();
+        let args = t.arguments(task);
+        let count = commands.len().max(args.len());
         match action {
             "escape" | "command-close" => t.command_cursor = None,
             "up" | "down" if count > 0 => {
@@ -939,12 +1199,18 @@ impl Host {
                     "enter" | "tab" => cursor.min(count.saturating_sub(1)),
                     _ => number(action, "command-").unwrap_or(count),
                 };
-                let Some(cmd) = commands.get(index) else {
+                let new = if let Some(arg) = args.get(index) {
+                    format!(
+                        "{} {arg} ",
+                        Tab::command_token(&t.draft).unwrap_or_default()
+                    )
+                } else if let Some(cmd) = commands.get(index) {
+                    format!("/{} ", cmd.name)
+                } else {
                     return;
                 };
-                let new = format!("/{} ", cmd.name);
                 let old = std::mem::replace(&mut t.draft, new.clone());
-                t.command_cursor = None;
+                t.command_cursor = (!t.arguments(task).is_empty()).then_some(0);
                 t.suffix = 0;
                 t.changed();
                 self.replace_prompt(tab, old, new);
@@ -1044,10 +1310,14 @@ impl Host {
             let Some(path) = t.mentions.get(i) else {
                 return;
             };
-            if browse {
-                if !path.ends_with('/') {
+            if let Some(reference) = t.references.get(&i) {
+                if reference.insert.starts_with('@')
+                    && winc_config::plugin::path_chips(&t.draft).count() >= 32
+                {
                     return;
                 }
+                new.push_str(&reference.insert);
+            } else if browse && path.ends_with('/') {
                 new.push_str(context::reference(path).trim_end_matches('"'));
                 if new.chars().count() > 10_000 {
                     return;

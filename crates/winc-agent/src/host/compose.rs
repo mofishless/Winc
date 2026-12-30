@@ -3,7 +3,68 @@ use super::*;
 use crate::{acp::StopReason, engine::Change};
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SendIntent {
+    Submit,
+    Queue,
+    Steer,
+    SendNow,
+}
+
+/// 同一份只读投影用于按钮、占位符和提交，草稿仍由 Tab 持有。
+pub(super) struct ComposerState {
+    pub primary: Option<SendIntent>,
+    pub alternate: Option<SendIntent>,
+    pub has_draft: bool,
+}
 impl Tab {
+    pub(super) fn message(&self, edit: bool) -> Option<String> {
+        if edit {
+            self.edit.as_ref().map(|(_, v)| v.clone())
+        } else {
+            Some(self.prompt())
+        }
+    }
+    pub(super) fn composer_state(&self, task: &Task) -> ComposerState {
+        use SendIntent::*;
+        let has_draft = self.edit.as_ref().map_or_else(
+            || !self.draft.trim().is_empty() || self.has_images(),
+            |(_, s)| !s.trim().is_empty(),
+        );
+        let (primary, alternate) = if task.archived
+            || task.elsewhere
+            || task.state == State::Cancelling
+            || task.timeline.pending()
+            || self.steering.is_some()
+        {
+            (None, None)
+        } else if task.state == State::Running && task.turn.is_some() {
+            if task.capabilities().steering && !self.queue_first {
+                (Some(Steer), Some(Queue))
+            } else {
+                (
+                    Some(Queue),
+                    Some(if task.capabilities().steering {
+                        Steer
+                    } else {
+                        SendNow
+                    }),
+                )
+            }
+        } else if task.turn.is_some() || !self.queue.is_empty() {
+            (Some(Queue), None)
+        } else if task.state == State::Starting {
+            (None, None)
+        } else {
+            (Some(Submit), None)
+        };
+        ComposerState {
+            primary,
+            alternate,
+            has_draft,
+        }
+    }
+
     pub(super) fn can_rewind(&self, task: &Task) -> bool {
         !task.archived
             && !task.elsewhere
@@ -45,7 +106,7 @@ impl Tab {
             return r.persist_draft(&self.task, None);
         }
         let data = obj([
-            ("text", s(&without_image_chips(&self.draft))),
+            ("text", s(without_image_chips(&self.draft))),
             ("queue", arr(self.queue.iter().map(|(_, v)| s(v)).collect())),
         ]);
         r.persist_draft(&self.task, Some(&data))
@@ -63,6 +124,7 @@ impl Tab {
             .filter(|q| !q.contains(['/', '@']) && !q.contains(char::is_whitespace))
             .map(|_| 0);
         self.mentions.clear();
+        self.references.clear();
         self.lookup
             .update(root, &self.draft[..self.draft.len() - self.suffix]);
         self.changed();
@@ -76,6 +138,20 @@ impl Tab {
     pub(super) fn command_token(draft: &str) -> Option<&str> {
         draft.strip_prefix('/')?;
         draft.split(char::is_whitespace).next()
+    }
+
+    pub(super) fn arguments<'a>(&self, task: &'a Task) -> Vec<&'a str> {
+        let Some((name, prefix)) = self.draft.strip_prefix('/').and_then(|s| s.split_once(' '))
+        else {
+            return Vec::new();
+        };
+        task.commands
+            .iter()
+            .filter(|c| c.name == name)
+            .flat_map(|cmd| &cmd.arguments)
+            .filter(|v| v.starts_with(prefix) && v.as_str() != prefix)
+            .map(String::as_str)
+            .collect()
     }
 
     pub(super) fn command_chip(&self, task: &Task) -> Option<&str> {
@@ -229,6 +305,11 @@ impl Host {
         for (&tab, t) in &mut self.tabs {
             if let Some(hits) = t.lookup.poll() {
                 t.mentions = hits;
+                if let Some(r) = &self.runner
+                    && let Some(task) = r.task(&t.task)
+                {
+                    t.add_references(task, r, &self.editors, &self.symbols);
+                }
                 redraw.push(tab);
             }
         }
@@ -300,48 +381,82 @@ impl Host {
         true
     }
 
-    pub(super) fn submit(&mut self, tab: u64, edit: bool) {
+    pub(super) fn submit(&mut self, tab: u64, edit: bool, alternate: bool) {
         let Some(t) = self.tabs.get(&tab) else {
             return;
         };
         let Some(task) = self.runner.as_ref().and_then(|r| r.task(&t.task)) else {
             return;
         };
-        if task.archived || task.elsewhere || task.state == State::Cancelling {
+        let state = t.composer_state(task);
+        let Some(intent) = state.alternate.filter(|_| alternate).or(state.primary) else {
             return;
-        }
-        let body = if edit {
-            let Some((_, v)) = &t.edit else {
-                return;
-            };
-            v.clone()
-        } else {
-            t.prompt()
         };
-        if body.trim().is_empty() {
+        let Some(body) = t
+            .message(edit)
+            .filter(|v| state.has_draft && !v.trim().is_empty())
+        else {
             return;
-        }
-        let queue = task.turn.is_some() || !t.queue.is_empty();
-        if queue {
-            if t.queue.len() >= 10 || (!edit && t.has_images()) {
-                self.notify(self.tr(
-                    "最多排队 10 条文字消息，图片请在空闲时发送",
-                    "Queue up to 10 text messages. Send images when idle.",
-                ));
-                return;
-            }
-        } else if !self.deliver(tab, &body, !edit) {
+        };
+        let key = t.task.clone();
+        if self.runner.as_ref().unwrap().configuring(&key) {
             self.notify(self.tr(
-                "暂时无法发送，已保留输入",
-                "Cannot send yet. Your input is preserved.",
+                "正在应用设置，请稍后发送",
+                "Applying settings. Try again shortly.",
             ));
             return;
         }
+        if !edit && t.has_images() && (intent != SendIntent::Submit || !task.capabilities().images)
+        {
+            self.notify(self.tr(
+                "请在支持图片的空闲会话中发送",
+                "Send images in an idle session with image support.",
+            ));
+            return;
+        }
+        match intent {
+            SendIntent::Queue | SendIntent::SendNow => {
+                if t.queue.len() >= 10 {
+                    self.notify(self.tr("最多排队 10 条消息", "Queue holds up to 10 messages"));
+                    return;
+                }
+                let t = self.tabs.get_mut(&tab).unwrap();
+                let token = crate::store::fresh_id();
+                if intent == SendIntent::SendNow {
+                    t.queue.push_front((token.clone(), body));
+                    t.immediate = Some(token);
+                    self.runner.as_mut().unwrap().cancel(&key);
+                } else {
+                    t.queue.push_back((token, body));
+                }
+            }
+            SendIntent::Steer => {
+                if self.runner.as_mut().unwrap().steer(&key, &body) {
+                    self.tabs.get_mut(&tab).unwrap().steering = Some((body, edit));
+                    self.render_composer(tab);
+                } else {
+                    self.notify(self.tr("无法追加，输入已保留", "Cannot steer. Draft kept."));
+                }
+                return;
+            }
+            SendIntent::Submit => {
+                if !self.deliver(tab, &body, !edit) {
+                    self.notify(self.tr(
+                        "暂时无法发送，已保留输入",
+                        "Cannot send yet. Your input is preserved.",
+                    ));
+                    return;
+                }
+            }
+        }
+        self.clear_sent(tab, edit);
+        self.render(tab);
+    }
+
+    pub(super) fn clear_sent(&mut self, tab: u64, edit: bool) {
         let t = self.tabs.get_mut(&tab).unwrap();
         t.confirm_delete = false;
-        if queue {
-            t.queue.push_back((crate::store::fresh_id(), body));
-        }
+        t.history_cursor = None;
         t.changed();
         if edit {
             t.edit = None;
@@ -358,28 +473,35 @@ impl Host {
             self.replace_prompt(tab, old, String::new());
         }
         self.flush_drafts(true);
-        self.render(tab);
     }
 
     pub(super) fn advance(&mut self, tab: u64, manual: bool) {
         let Some(t) = self.tabs.get(&tab) else {
             return;
         };
-        let Some((_, body)) = t.queue.front() else {
+        let Some((token, body)) = t.queue.front() else {
             return;
         };
         let Some(task) = self.runner.as_ref().and_then(|r| r.task(&t.task)) else {
             return;
         };
-        if task.turn.is_some() || (!manual && t.paused) {
+        let immediate = t.immediate.as_ref() == Some(token) && task.state == State::Ready;
+        if task.archived
+            || task.elsewhere
+            || task.timeline.pending()
+            || task.turn.is_some()
+            || (!manual && !immediate && t.paused)
+            || self.runner.as_ref().unwrap().configuring(&t.task)
+        {
             return;
         }
         let success = task.state == State::Ready
             && matches!(task.timeline.entries().last(),Some(Entry::End(end)) if end.stop==StopReason::EndTurn);
         let body = body.clone();
-        let sent = (manual || success) && self.deliver(tab, &body, false);
+        let sent = (manual || immediate || success) && self.deliver(tab, &body, false);
         let t = self.tabs.get_mut(&tab).unwrap();
-        t.paused = !sent;
+        t.immediate = None;
+        t.paused = !sent || (immediate && t.paused && t.queue.len() > 1);
         if sent {
             t.queue.pop_front();
             t.changed();

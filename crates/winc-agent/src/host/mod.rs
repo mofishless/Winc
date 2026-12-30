@@ -46,10 +46,17 @@ struct Tab {
     width: u64,
     height: Option<u64>,
     options_open: bool,
+    mode_open: Option<usize>,
+    history_cursor: Option<usize>,
+    immediate: Option<String>,
+    steering: Option<(String, bool)>,
+    hidden_revision: u64,
+    queue_first: bool,
     usage_open: bool,
     draft: String,
     submitted: Option<String>,
     mentions: Vec<String>,
+    references: BTreeMap<usize, context::Reference>,
     lookup: search::Search,
     /// 光标后保留的正文字节数。
     suffix: usize,
@@ -100,11 +107,16 @@ struct Host {
     tabs: BTreeMap<u64, Tab>,
     /// 当前标签是本插件的任务页时，它的标签号。
     active: Option<u64>,
+    visibility_known: bool,
+    queue_first: bool,
     search: String,
     places: Vec<git::Worktree>,
     preferred: String,
     available: Vec<&'static catalog::Agent>,
     next: u64,
+    editors: Vec<String>,
+    symbols: Vec<(String, String, u64)>,
+    symbols_pending: BTreeMap<u64, String>,
     editor_request: Option<(u64, Option<String>)>,
     reviews: BTreeMap<String, review::Review>,
     /// 这次事件把等待中的确认收掉了（页面上的确认弹层要撤掉）的任务页标签号，处理完事件后重画。
@@ -131,6 +143,7 @@ impl Host {
     }
     fn setup(&mut self, p: &Json) {
         let settings = p.get("settings").unwrap_or(&Json::Null);
+        self.queue_first = settings.get("queueFirst").and_then(Json::as_bool) == Some(true);
         self.preferred = text(settings, "defaultAgent")
             .unwrap_or("claude")
             .to_owned();
@@ -148,6 +161,10 @@ impl Host {
             .map(|a| a.agent)
             .collect();
         if let Some(r) = &mut self.runner {
+            for t in self.tabs.values_mut() {
+                t.queue_first = self.queue_first;
+            }
+            r.suggestions = settings.get("promptSuggestions").and_then(Json::as_bool) == Some(true);
             r.set_starts(starts);
         }
     }
@@ -157,8 +174,12 @@ impl Host {
             r.shutdown();
         }
         self.tabs.clear();
+        self.editors.clear();
+        self.symbols.clear();
+        self.symbols_pending.clear();
         self.editor_request = None;
         self.reviews.clear();
+        self.visibility_known = false;
         self.active = None;
         self.places.clear();
         self.search.clear();
@@ -189,6 +210,16 @@ impl Host {
         self.places = places(&path, git::worktrees(&path));
         self.runner = Some(r);
     }
+    fn hidden(&mut self, tab: u64) -> bool {
+        if self.visibility_known
+            && self.active != Some(tab)
+            && let Some(t) = self.tabs.get_mut(&tab)
+        {
+            t.hidden_revision += 1;
+            return true;
+        }
+        false
+    }
     fn refresh(&mut self) {
         self.restore_copies();
         self.flush_drafts(false);
@@ -200,10 +231,52 @@ impl Host {
         if !changes.is_empty() {
             let mut redraw = false;
             for change in changes {
+                let trace = wire::trace_start(&change, self.out.len());
                 match change {
+                    Signal::ConfigFailed(id) => {
+                        if let Some((&tab, _)) = self.tabs.iter().find(|(_, t)| t.task == id) {
+                            self.notify(self.tr(
+                                "设置失败，已恢复原值",
+                                "Setting failed. Previous value restored.",
+                            ));
+                            self.render_composer(tab);
+                        }
+                    }
+                    Signal::Steered(id, body, accepted) => {
+                        if let Some((&tab, t)) = self.tabs.iter_mut().find(|(_, t)| t.task == id)
+                            && let Some((sent, edit)) = t.steering.take()
+                        {
+                            if accepted && sent == body && t.message(edit).as_deref() == Some(&body)
+                            {
+                                self.clear_sent(tab, edit);
+                            } else if !accepted {
+                                self.notify(self.tr(
+                                    "未加入当前轮次，请核对草稿后重试",
+                                    "Steer failed. Check the draft before retrying.",
+                                ));
+                            }
+                            self.render(tab);
+                        }
+                    }
                     Signal::List => redraw = true,
+                    Signal::Tool(id, at) => {
+                        if let Some((&tab, _)) = self.tabs.iter().find(|(_, t)| t.task == id)
+                            && !self.hidden(tab)
+                            && !self.stream_tool(tab, at)
+                        {
+                            self.render(tab);
+                        }
+                    }
+                    Signal::Usage(id) => {
+                        if let Some((&tab, _)) = self.tabs.iter().find(|(_, t)| t.task == id)
+                            && !self.hidden(tab)
+                        {
+                            self.render_composer(tab);
+                        }
+                    }
                     Signal::Reply(id, at) => {
                         if let Some((&tab, _)) = self.tabs.iter().find(|(_, t)| t.task == id)
+                            && !self.hidden(tab)
                             && !self.stream_reply(tab, at)
                         {
                             self.render(tab);
@@ -222,13 +295,31 @@ impl Host {
                             .map(|(k, _)| *k)
                             .collect();
                         for tab in tabs {
+                            if let Some(t) = self.tabs.get_mut(&tab)
+                                && let Some(task) = self.runner.as_ref().and_then(|r| r.task(&id))
+                                && task.turn.is_none()
+                            {
+                                t.steering = None;
+                            }
                             self.advance(tab, false);
-                            self.render(tab);
+                            if !self.hidden(tab) {
+                                self.render(tab);
+                            }
                         }
                     }
                     Signal::Attention(id, why) => {
                         redraw = true;
                         if why == Attention::Permission
+                            && !self
+                                .runner
+                                .as_ref()
+                                .and_then(|r| r.task(&id))
+                                .and_then(|t| t.session.as_ref())
+                                .is_some_and(|s| {
+                                    s.options.iter().any(|o| {
+                                        o.semantic() == crate::agent_ui::ConfigSemantic::Approval
+                                    })
+                                })
                             && self.tabs.values().any(|t| t.task == id && t.auto)
                             && self.allow_once(&id)
                         {
@@ -263,6 +354,9 @@ impl Host {
                             .unwrap_or("");
                         self.notify(&format!("{label} · {name}"));
                     }
+                }
+                if let Some(trace) = trace {
+                    trace.finish(&self.out);
                 }
             }
             if redraw {

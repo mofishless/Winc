@@ -338,13 +338,30 @@ pub struct ConfigOption {
     pub values: Vec<Choice>,
 }
 
+/// 只记录明确声明或已观察到的能力。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Capabilities {
+    /// 支持 _session/steering。
+    pub steering: bool,
+    /// 接收图片块。
+    pub images: bool,
+    /// 支持 session/fork。
+    pub fork: bool,
+    /// 支持服务端回退。
+    pub rollback: bool,
+    /// 上报后台任务。
+    pub background_tasks: bool,
+    /// 上报上下文用量。
+    pub usage: bool,
+}
+
 /// 初始化的协商结果。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Negotiated {
     /// agent 能否恢复保存的会话。
     pub load_session: bool,
-    /// agent 能否分叉会话（实验性的 `session/fork`）。
-    pub fork_session: bool,
+    /// 当前连接的能力。
+    pub capabilities: Capabilities,
     /// agent 报告的登录方式的名称。
     pub logins: Vec<String>,
     /// agent 报告的名称与版本。
@@ -389,6 +406,21 @@ pub enum Update {
     Plan(Vec<PlanEntry>),
     /// 可用设置。
     Config(Vec<ConfigOption>),
+    /// 旧版会话模式变动。
+    Mode(String),
+    /// 下一条消息的建议。
+    Suggestion(String),
+    /// 后台任务或子智能体更新。
+    Activity {
+        /// 任务编号。
+        id: String,
+        /// 当前标题。
+        title: String,
+        /// 是否为子智能体。
+        child: bool,
+        /// 是否已经结束。
+        finished: bool,
+    },
     /// 可用命令。
     Commands(Vec<SlashCommand>),
     /// 上下文占用。
@@ -409,4 +441,6 @@ pub struct SlashCommand {
     pub description: String,
     /// 输入参数提示。
     pub hint: String,
+    /// 适配器给出的参数候选。
+    pub arguments: Vec<String>,
 }

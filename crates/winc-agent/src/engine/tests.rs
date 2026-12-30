@@ -166,9 +166,11 @@ fn a_turn_with_a_permission_round_trip() {
     assert_eq!(runner.task(&id).unwrap().group(), Group::Waiting);
     assert_eq!(tool(runner.task(&id).unwrap()), Status::InProgress);
 
-    // 越界的选项按取消应答。
+    // 越界的选项不应答，显式取消才发送取消。
     let first = token(runner.task(&id).unwrap());
-    assert!(runner.answer(&id, &first, Some(9)));
+    assert!(!runner.answer(&id, &first, Some(9)));
+    assert!(fake.responses().is_empty());
+    assert!(runner.answer(&id, &first, None));
     assert_eq!(
         fake.responses(),
         [(Json::Number(41.0), Ok(json(CANCELLED)))]

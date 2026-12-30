@@ -80,6 +80,16 @@ impl Host {
         let Some(id) = count(msg, "id") else {
             return;
         };
+        if let Some(path) = self.symbols_pending.remove(&id) {
+            if let Some(result) = msg.get("result") {
+                for row in list(result, "symbols").iter().take(256) {
+                    if let (Some(name), Some(line)) = (text(row, "name"), count(row, "line")) {
+                        self.symbols.push((path.clone(), name.to_owned(), line));
+                    }
+                }
+            }
+            return;
+        }
         if self.complete_undo(id, msg) {
             return;
         }
@@ -123,5 +133,82 @@ pub(super) fn reference(path: &str) -> String {
         format!("@\"{path}\"")
     } else {
         format!("@{path}")
+    }
+}
+
+pub(super) struct Reference {
+    pub zh: &'static str,
+    pub en: &'static str,
+    pub insert: String,
+}
+
+impl Tab {
+    pub(super) fn add_references(
+        &mut self,
+        task: &Task,
+        r: &Runner,
+        editors: &[String],
+        symbols: &[(String, String, u64)],
+    ) {
+        let Some((_, query)) = query(&self.draft[..self.draft.len() - self.suffix]) else {
+            return;
+        };
+        if query.contains('/') {
+            return;
+        }
+        let q = query.to_lowercase();
+        let matches = |s: &str| s.to_lowercase().contains(&q);
+        let mut extra = Vec::new();
+        for path in editors.iter().filter(|p| matches(p)).take(5) {
+            let p = paths::relative(path, &task.cwd);
+            if !p.contains(['"', '\n']) {
+                extra.push((
+                    p.clone(),
+                    Reference {
+                        zh: "打开的编辑器",
+                        en: "Open editors",
+                        insert: format!("@\"{p}\""),
+                    },
+                ));
+            }
+        }
+        for (path, name, line) in symbols.iter().filter(|(_, n, _)| matches(n)).take(5) {
+            let p = paths::relative(path, &task.cwd);
+            if !p.contains(['"', '\n']) {
+                extra.push((
+                    format!("{name} · {p}:{line}"),
+                    Reference {
+                        zh: "符号",
+                        en: "Symbols",
+                        insert: format!("@\"{p}\" L{line} {name}"),
+                    },
+                ));
+            }
+        }
+        for other in r
+            .tasks()
+            .filter(|o| o.id != task.id && !o.archived && !o.elsewhere)
+            .filter_map(Task::title)
+            .filter(|s| matches(s))
+            .take(4)
+        {
+            extra.push((
+                other.into(),
+                Reference {
+                    zh: "其他任务",
+                    en: "Other tasks",
+                    insert: format!("「{other}」"),
+                },
+            ));
+        }
+        let start = self.mentions.len().min(8);
+        if !extra.is_empty() {
+            let tail = self.mentions.split_off(start);
+            for (label, reference) in extra {
+                self.references.insert(self.mentions.len(), reference);
+                self.mentions.push(label);
+            }
+            self.mentions.extend(tail);
+        }
     }
 }

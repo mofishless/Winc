@@ -82,10 +82,10 @@ fn permission_is_bound_to_tab_and_request() {
     fake.send(r#"{"id":"A","method":"session/request_permission","params":{"sessionId":"S","toolCall":{"toolCallId":"T","title":"test"},"options":[{"kind":"reject_once","name":"No","optionId":"deny"},{"kind":"allow_once","name":"Yes","optionId":"ok"}]}}"#);
     host.refresh();
     let nodes = &host.tabs[&1].previous;
-    let card = list(&nodes[1], "children").last().unwrap();
+    let card = list(&nodes[2], "children").last().unwrap();
     let button = list(card, "children")
         .iter()
-        .find(|node| text(node, "text") == Some("Yes"))
+        .find(|node| text(node, "text") == Some("2. Yes"))
         .unwrap();
     let action = text(button, "id").unwrap().to_owned();
     let click = |tab| obj([("page", s("task")), ("tab", num(tab)), ("id", s(&action))]);
@@ -348,7 +348,7 @@ fn conversing(zh: bool, before: impl FnOnce(&mut Host)) -> (Host, crate::fake::F
     let (mut host, fake, root) = begun(zh, before);
     fake.ok(
         "initialize",
-        r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
+        r#"{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}"#,
     );
     host.refresh();
     fake.ok("session/new", r#"{"sessionId":"S"}"#);
@@ -597,7 +597,7 @@ fn a_permission_card_stands_in_for_its_tool_row() {
                 .unwrap_or_else(|| panic!("卡片上没有「{wanted}」"))
                 .to_owned()
         };
-        (id("Yes"), id("src/main.rs"))
+        (id("2. Yes"), id("src/main.rs"))
     };
     let opened = source.to_string_lossy().into_owned();
     host.handle("winc/click", &click(&file));
@@ -918,7 +918,7 @@ fn usage_chip_precedes_the_active_composer_action() {
         assert_eq!(text(nodes[i], "text"), Some("3%"));
         assert_eq!(text(nodes[i + 1], "id"), Some(action));
     };
-    check(&host, "stop");
+    check(&host, "enqueue");
     fake.ok("session/prompt", r#"{"stopReason":"end_turn"}"#);
     host.refresh();
     check(&host, "send");
@@ -1906,7 +1906,7 @@ fn composer_states_for_wide_and_narrow_windows() {
                 2
             );
             assert_eq!(has("usage"), width >= 380);
-            assert_eq!(has("enqueue"), action == "stop" && width >= 420);
+            assert_eq!(has("enqueue"), action == "stop");
             if let Some(usage) = nodes.iter().find(|n| text(n, "id") == Some("usage")) {
                 assert_eq!(usage.get("ring").and_then(Json::as_number), Some(0.384));
             }
@@ -2335,7 +2335,7 @@ fn fork_copies_the_conversation_and_continues_the_forked_session() {
     let forked = runner.task(&new_id).unwrap();
     assert_eq!(forked.state, State::Ready);
     assert_eq!(forked.session.as_ref().unwrap().id, "S2");
-    assert!(forked.session.as_ref().unwrap().fork);
+    assert!(forked.session.as_ref().unwrap().capabilities.fork);
     assert_eq!(forked.timeline.entries().len(), 3);
     assert!(matches!(
         forked.timeline.entries().last(),
@@ -3094,4 +3094,223 @@ fn confirm_popover_fixtures_for_a_long_conversation() {
         }
         finish(h, &root);
     }
+}
+
+fn profiled(agent: &str) -> (Host, crate::fake::Fake, PathBuf) {
+    let (mut h, fake, root) = fresh_task(true, |_| {});
+    let data = Json::parse(match agent {
+        "claude" => include_str!("../../tests/fixtures/claude.json"),
+        "codex" => include_str!("../../tests/fixtures/codex.json"),
+        _ => include_str!("../../tests/fixtures/opencode.json"),
+    })
+    .unwrap();
+    h.runner
+        .as_mut()
+        .unwrap()
+        .prepare(&h.tabs[&1].task, agent, &root);
+    fake.ok("initialize", &data.get("initialize").unwrap().compact());
+    h.refresh();
+    fake.ok("session/new", &data.get("new").unwrap().compact());
+    h.refresh();
+    (h, fake, root)
+}
+#[test]
+fn composer_profile_matrix() {
+    use compose::SendIntent;
+    for agent in ["claude", "codex", "opencode"] {
+        let (mut h, fake, root) = profiled(agent);
+        let key = h.tabs[&1].task.clone();
+        let fresh = h.runner.as_ref().unwrap().task(&key).unwrap().clone();
+        send_text(&mut h, "hello");
+        let mut task = h.runner.as_ref().unwrap().task(&key).unwrap().clone();
+        let index = task
+            .session
+            .as_ref()
+            .unwrap()
+            .options
+            .iter()
+            .position(|o| o.id == "mode")
+            .unwrap();
+        let running = task.clone();
+        end_turn(&mut h, &fake);
+        let idle = h.runner.as_ref().unwrap().task(&key).unwrap().clone();
+        for state in [
+            "fresh",
+            "idle",
+            "running",
+            "menu",
+            "waiting",
+            "failed",
+            "archived",
+            "readonly",
+            "cancelling",
+        ] {
+            task = match state {
+                "fresh" => fresh.clone(),
+                "running" | "waiting" | "cancelling" => running.clone(),
+                _ => idle.clone(),
+            };
+            match state {
+                "archived" => task.archived = true,
+                "readonly" => task.elsewhere = true,
+                "failed" => {
+                    task.state = State::Failed {
+                        fail: crate::task::Fail::Session,
+                        detail: "error".into(),
+                    }
+                }
+                "cancelling" => task.state = State::Cancelling,
+                "waiting" => {
+                    task.timeline.ask(crate::timeline::Ask {
+                        token: "fixture".into(),
+                        title: "Run tests".into(),
+                        kind: crate::acp::ToolKind::Execute,
+                        input: "cargo test".into(),
+                        paths: vec![],
+                        options: vec![crate::acp::PermissionOption {
+                            id: "allow".into(),
+                            name: "Allow once".into(),
+                            kind: crate::acp::PermissionKind::AllowOnce,
+                        }],
+                        outcome: None,
+                    });
+                }
+                _ => {}
+            }
+            for width in [310, 390, 480, 940] {
+                let mut t = Tab {
+                    width,
+                    mode_open: (state == "menu").then_some(index),
+                    ..Tab::default()
+                };
+                if state == "waiting" {
+                    t.queue.push_back(("q".into(), "next".into()));
+                }
+                let expected = match state {
+                    "waiting" | "archived" | "readonly" | "cancelling" => None,
+                    "running" => Some(SendIntent::Steer),
+                    _ => Some(SendIntent::Submit),
+                };
+                assert_eq!(t.composer_state(&task).primary, expected);
+                let nodes = h.nodes(&task, &t);
+                let has = |id| nodes.iter().any(|n| pages::find(n, id).is_some());
+                assert_eq!(has("prompt"), !matches!(state, "archived" | "readonly"));
+                assert_eq!(has("mode-popup"), state == "menu");
+                assert_eq!(has("approve-fixture"), state == "waiting");
+                if let Some(dir) = std::env::var_os("WINC_AGENT_FIXTURES") {
+                    std::fs::write(
+                        PathBuf::from(dir).join(format!("{agent}-{state}-{width}.json")),
+                        arr(nodes).compact(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        finish(h, &root);
+    }
+}
+#[test]
+fn steer_waits_for_ack_and_config_errors_restore_choices() {
+    let (mut h, fake, root) = profiled("codex");
+    send_text(&mut h, "hello");
+    send_text(&mut h, "guide");
+    assert_eq!(fake.requests(crate::acp::STEER).len(), 1);
+    fake.err(crate::acp::STEER, -1, "failed");
+    h.refresh();
+    assert_eq!(h.tabs[&1].draft, "guide");
+    h.handle("winc/click", &click("send"));
+    fake.ok(crate::acp::STEER, r#"{"outcome":"injected"}"#);
+    h.refresh();
+    assert!(h.tabs[&1].draft.is_empty());
+    assert_eq!(prompts(&fake), ["hello"]);
+    end_turn(&mut h, &fake);
+    h.handle("winc/click", &click("mode-3"));
+    h.handle("winc/click", &click("pick-3-3"));
+    assert_eq!(
+        text(&fake.requests("session/set_config_option")[0].1, "value"),
+        Some("agent-full-access")
+    );
+    fake.err("session/set_config_option", -1, "denied");
+    h.refresh();
+    let task = h.runner.as_ref().unwrap().task(&h.tabs[&1].task).unwrap();
+    assert_eq!(
+        task.session.as_ref().unwrap().options[3].current.as_deref(),
+        Some("agent")
+    );
+    finish(h, &root);
+}
+
+#[test]
+fn alternate_stops_then_sends_exactly_once() {
+    let (mut h, fake, root) = conversing(false, |_| {});
+    input(&mut h, "prompt", "urgent");
+    h.handle("winc/click", &click("alternate"));
+    assert_eq!(fake.notices("session/cancel").len(), 1);
+    assert_eq!(prompts(&fake), ["hello"]);
+    fake.ok("session/prompt", r#"{"stopReason":"cancelled"}"#);
+    h.refresh();
+    h.refresh();
+    assert_eq!(prompts(&fake), ["hello", "urgent"]);
+    finish(h, &root);
+}
+
+#[test]
+fn permission_shortcut_is_scoped_to_the_visible_request() {
+    let (mut h, fake, root) = conversing(false, |_| {});
+    let mut previous = String::new();
+    for i in 1..=2 {
+        fake.send(&format!(r#"{{"id":{i},"method":"session/request_permission","params":{{"sessionId":"S","options":[{{"kind":"allow_once","name":"Allow","optionId":"yes"}}]}}}}"#));
+        h.refresh();
+        let id = shown(&h)
+            .into_iter()
+            .filter_map(|n| text(n, "id"))
+            .find(|id| id.starts_with("approve-"))
+            .unwrap()
+            .to_owned();
+        let key = |id: &str| {
+            obj([
+                ("page", s("task")),
+                ("id", s(id)),
+                ("tab", num(1.)),
+                ("key", s("1")),
+            ])
+        };
+        h.handle("winc/key", &key(&previous));
+        assert_eq!(fake.responses().len(), i - 1);
+        h.handle("winc/key", &key(&id));
+        assert_eq!(fake.responses().len(), i);
+        previous = id;
+    }
+    finish(h, &root);
+}
+
+#[test]
+fn incremental_tool_output_and_hidden_tab_catch_up() {
+    let (mut h, fake, root) = conversing(false, |_| {});
+    h.handle("winc/activeEditorChanged", &active(Some(1)));
+    fake.send(r#"{"method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"tool_call","toolCallId":"a","title":"test"}}}"#);
+    h.refresh();
+    h.out.clear();
+    let update = |status: &str| {
+        fake.send(&format!(r#"{{"method":"session/update","params":{{"sessionId":"S","update":{{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"{status}"}}}}}}"#))
+    };
+    update("in_progress");
+    h.refresh();
+    assert!(
+        h.out
+            .iter()
+            .any(|m| text(m.get("params").unwrap(), "id") == Some("tool-1"))
+    );
+    h.handle("winc/activeEditorChanged", &active(None));
+    h.out.clear();
+    update("completed");
+    h.refresh();
+    assert!(h.out.is_empty());
+    h.handle("winc/activeEditorChanged", &active(Some(1)));
+    assert!(
+        h.out
+            .iter()
+            .any(|m| text(m, "method") == Some("winc/update"))
+    );
+    finish(h, &root);
 }

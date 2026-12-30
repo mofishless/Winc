@@ -1,0 +1,111 @@
+{
+  "initialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "mcpCapabilities": {
+        "http": true,
+        "sse": false
+      },
+      "promptCapabilities": {
+        "embeddedContext": true,
+        "image": true
+      },
+      "sessionCapabilities": {
+        "additionalDirectories": {},
+        "close": {},
+        "delete": {},
+        "fork": {},
+        "list": {},
+        "resume": {}
+      },
+      "_meta": {
+        "opencode/child-session-updates": true
+      }
+    },
+    "_meta": {
+      "steering": {
+        "supported": true
+      }
+    },
+    "agentInfo": {
+      "name": "OpenCode",
+      "version": "2.6.6"
+    }
+  },
+  "new": {
+    "sessionId": "fixture",
+    "configOptions": [
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "coding-plan/glm-5.4",
+        "options": [
+          {
+            "value": "coding-plan/glm-5.4",
+            "name": "Zhipu GLM / GLM-5.4"
+          }
+        ]
+      },
+      {
+        "id": "effort",
+        "name": "Effort",
+        "description": "Available effort levels for this model",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "default",
+        "options": [
+          {
+            "value": "none",
+            "name": "None"
+          },
+          {
+            "value": "minimal",
+            "name": "Minimal"
+          },
+          {
+            "value": "low",
+            "name": "Low"
+          },
+          {
+            "value": "medium",
+            "name": "Medium"
+          },
+          {
+            "value": "high",
+            "name": "High"
+          },
+          {
+            "value": "xhigh",
+            "name": "Xhigh"
+          },
+          {
+            "value": "default",
+            "name": "Default"
+          }
+        ]
+      },
+      {
+        "id": "mode",
+        "name": "Session Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": "build",
+        "options": [
+          {
+            "value": "build",
+            "name": "Build",
+            "description": "The default agent. Executes tools based on configured permissions."
+          },
+          {
+            "value": "plan",
+            "name": "Plan",
+            "description": "Read-only agent for exploring the codebase and planning work before implementation."
+          }
+        ]
+      }
+    ]
+  }
+}

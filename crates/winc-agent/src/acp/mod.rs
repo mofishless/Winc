@@ -9,6 +9,7 @@ mod encode;
 mod persist;
 mod types;
 
+pub(crate) use decode::options;
 pub use decode::{Meaning, auth_required, meaning, negotiated, session, sign_in_words, stop};
 pub use types::*;
 
@@ -27,6 +28,8 @@ pub const LOAD_SESSION: &str = "session/load";
 pub const FORK_SESSION: &str = "session/fork";
 /// `session/prompt` 请求。
 pub const PROMPT: &str = "session/prompt";
+/// 在进行中的一轮追加提示。
+pub const STEER: &str = "_session/steering";
 /// `session/cancel` 通知。
 pub const CANCEL: &str = "session/cancel";
 /// `session/set_config_option` 请求。

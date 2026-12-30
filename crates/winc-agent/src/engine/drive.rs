@@ -55,6 +55,7 @@ impl Runner {
         let Some(task) = self.tasks.get_mut(id) else {
             return;
         };
+        task.suggestion.clear();
         task.timeline.user(text.to_owned(), now);
         task.title.get_or_insert_with(|| title(text));
         task.turn = Some(Turn {
@@ -163,6 +164,9 @@ impl Runner {
         let Some(live) = self.links.get_mut(id) else {
             return false;
         };
+        if option.is_some() && chosen.is_none() {
+            return false;
+        }
         let (_, request) = live.asks.remove(pending);
         let outcome = acp::permission(chosen.as_ref().map(|option| option.id.as_str()));
         let sent = live.link.respond(&request, &outcome);
@@ -175,11 +179,66 @@ impl Runner {
         sent
     }
 
+    pub(crate) fn steer(&mut self, id: &str, text: &str) -> bool {
+        let Some(task) = self.task(id) else {
+            return false;
+        };
+        if task.state != State::Running
+            || task.archived
+            || task.elsewhere
+            || task.timeline.pending()
+            || !task.capabilities().steering
+            || text.trim().is_empty()
+        {
+            return false;
+        }
+        let Some(session) = &task.session else {
+            return false;
+        };
+        let mut params = acp::prompt(&session.id, text);
+        if let Json::Object(fields) = &mut params {
+            fields.insert(
+                "_meta".into(),
+                Json::object([(
+                    "steering",
+                    Json::object([("idleBehavior", crate::json::string("promptRequired"))]),
+                )]),
+            );
+        }
+        let Some(live) = self.links.get_mut(id) else {
+            return false;
+        };
+        if live
+            .waiting
+            .iter()
+            .any(|(_, w)| matches!(w, Waiting::Steer(_)))
+        {
+            return false;
+        }
+        let Some(request) = live.link.request(acp::STEER, &params) else {
+            return false;
+        };
+        live.action_at.get_or_insert_with(Instant::now);
+        live.waiting
+            .push((request, Waiting::Steer(text.to_owned())));
+        true
+    }
+
     /// 设置会话的一个配置选项，例如模型、推理档位、权限模式。
     ///
     /// agent 没有在运行时只记下这个选择：会话建立后，与 agent 报告的当前值不同的选择会被补发。
     /// 没有这个选项，或 `value` 不在它的取值里时返回假。
     pub fn choose(&mut self, id: &str, config: &str, value: &str) -> bool {
+        if !self.claims.contains_key(id)
+            || self.task(id).is_none_or(|t| t.archived || t.elsewhere)
+            || self.links.get(id).is_some_and(|l| {
+                l.waiting
+                    .iter()
+                    .any(|(_, w)| matches!(w,Waiting::Config{key,..} if key==config))
+            })
+        {
+            return false;
+        }
         let known = self.task(id).and_then(|task| {
             let session = task.session.as_ref()?;
             let option = session.options.iter().find(|option| option.id == config)?;
@@ -191,14 +250,10 @@ impl Runner {
         if !option.values.iter().any(|choice| choice.value == value) {
             return false;
         }
-        if let Some(task) = self.tasks.get_mut(id)
-            && let Some(current) = task
-                .session
-                .as_mut()
-                .and_then(|session| session.options.iter_mut().find(|own| own.id == config))
-                .map(|own| &mut own.current)
+        if option.semantic() == crate::agent_ui::ConfigSemantic::Model
+            && let Some(s) = self.tasks.get_mut(id).and_then(|t| t.session.as_mut())
         {
-            *current = Some(value.to_owned());
+            s.remember_effort();
         }
         let params = match (option.legacy, config) {
             (true, "model") => (acp::SET_MODEL, acp::model(&session, value)),
@@ -212,14 +267,40 @@ impl Runner {
             Some(live) if settling(live) => true,
             Some(live) => match live.link.request(params.0, &params.1) {
                 Some(request) => {
-                    live.waiting.push((request, Waiting::Config));
+                    live.action_at.get_or_insert_with(Instant::now);
+                    live.waiting.push((
+                        request,
+                        Waiting::Config {
+                            key: config.into(),
+                            value: value.into(),
+                            previous: option.current.clone(),
+                        },
+                    ));
                     true
                 }
                 None => false,
             },
         };
+        if !sent {
+            self.signals.push_back(Signal::ConfigFailed(id.to_owned()));
+        }
+        if sent && self.links.get(id).is_none_or(settling) {
+            self.set_current(id, config, Some(value.into()));
+            self.save(id);
+        }
         self.touch(id);
         sent
+    }
+
+    fn set_current(&mut self, id: &str, key: &str, value: Option<String>) {
+        if let Some(o) = self
+            .tasks
+            .get_mut(id)
+            .and_then(|t| t.session.as_mut())
+            .and_then(|s| s.options.iter_mut().find(|o| o.id == key))
+        {
+            o.current = value;
+        }
     }
 
     /// 处理连接上取到的一项。
@@ -288,7 +369,15 @@ impl Runner {
                 .waiting
                 .iter()
                 .position(|(sent, _)| *sent as f64 == number)?;
-            Some(live.waiting.remove(at).1)
+            let kind = live.waiting.remove(at).1;
+            if !live
+                .waiting
+                .iter()
+                .any(|(_, w)| matches!(w, Waiting::Config { .. } | Waiting::Steer(_)))
+            {
+                live.action_at = None;
+            }
+            Some(kind)
         });
         let Some(kind) = kind else {
             return;
@@ -315,7 +404,14 @@ impl Runner {
                 acp::session(&result).or_else(|| {
                     result.as_object()?;
                     let old = self.task(id)?.session.as_ref()?;
-                    Some((old.id.clone(), old.options.clone()))
+                    Some((
+                        old.id.clone(),
+                        if result.get("configOptions").is_some() {
+                            acp::options(&result)
+                        } else {
+                            old.options.clone()
+                        },
+                    ))
                 }),
             ) {
                 (Some(error), _) if acp::auth_required(&error) => {
@@ -365,7 +461,79 @@ impl Runner {
                 (None, None) => self.fail(id, Fail::Protocol, protocol(&result)),
             },
             Waiting::Prompt => self.turn_ended(id, acp::stop(&result), error),
-            Waiting::Config => {}
+            Waiting::Config {
+                key,
+                value,
+                previous,
+            } => {
+                let model = self
+                    .task(id)
+                    .and_then(|t| t.session.as_ref())
+                    .is_some_and(|s| {
+                        s.options.iter().any(|o| {
+                            o.id == key && o.semantic() == crate::agent_ui::ConfigSemantic::Model
+                        })
+                    });
+                let failed = error.is_some();
+                if failed {
+                    self.set_current(id, &key, previous);
+                    self.signals.push_back(Signal::ConfigFailed(id.to_owned()));
+                    if self
+                        .task(id)
+                        .is_some_and(|t| t.state == State::Starting && t.turn.is_some())
+                    {
+                        self.fail(
+                            id,
+                            Fail::Session,
+                            "Could not restore session settings".into(),
+                        );
+                        return;
+                    }
+                } else if result.get("configOptions").is_some() {
+                    self.updated(id, &Update::Config(acp::options(&result)));
+                } else {
+                    self.set_current(id, &key, Some(value));
+                }
+                if !failed && let Some(s) = self.tasks.get_mut(id).and_then(|t| t.session.as_mut())
+                {
+                    if model {
+                        if let Some((m, o)) = s.effort()
+                            && let Some(v) = s.efforts.get(m)
+                            && Some(v) != o.current.as_ref()
+                            && o.values.iter().any(|c| c.value == *v)
+                        {
+                            let (key, value) = (o.id.clone(), v.clone());
+                            self.choose(id, &key, &value);
+                        }
+                    } else {
+                        s.remember_effort();
+                    }
+                }
+                if !self.configuring(id)
+                    && self.task(id).is_some_and(|t| t.state == State::Starting)
+                {
+                    self.send_pending(id);
+                }
+                self.touch(id);
+                self.save(id);
+            }
+            Waiting::Steer(body) => {
+                let accepted = error.is_none()
+                    && matches!(
+                        crate::json::text(&result, "outcome"),
+                        Some("injected" | "steered")
+                    );
+                if accepted
+                    && let Some(task) = self.tasks.get_mut(id)
+                    && task.turn.is_some()
+                    && !matches!(task.timeline.entries().last(), Some(Entry::User{text,..}) if *text==body)
+                {
+                    task.timeline.steer(body.clone(), now_ms());
+                    self.touch(id);
+                }
+                self.signals
+                    .push_back(Signal::Steered(id.to_owned(), body, accepted));
+            }
         }
     }
 
@@ -384,7 +552,16 @@ impl Runner {
         match launched {
             Ok(link) => {
                 let mut live = Live::new(link);
-                let params = acp::initialize(&self.client.0, &self.client.1);
+                let mut params = acp::initialize(&self.client.0, &self.client.1);
+                if self.suggestions
+                    && let Json::Object(root) = &mut params
+                    && let Some(Json::Object(caps)) = root.get_mut("clientCapabilities")
+                {
+                    caps.insert(
+                        "session".into(),
+                        Json::object([("promptSuggestions", Json::Object(Default::default()))]),
+                    );
+                }
                 match live.link.request(acp::INITIALIZE, &params) {
                     Some(request) => {
                         live.waiting.push((request, Waiting::Initialize));
@@ -412,11 +589,11 @@ impl Runner {
         };
         if let Some(live) = self.links.get_mut(id) {
             live.resumable = negotiated.load_session;
-            live.fork_session = negotiated.fork_session;
+            live.capabilities = negotiated.capabilities;
             live.about = negotiated.about.clone();
         }
         if let Some(source) = pending {
-            if !negotiated.fork_session {
+            if !negotiated.capabilities.fork {
                 self.pending_forks.remove(id);
                 return self.fail(id, Fail::Session, "session/fork unsupported".to_owned());
             }
@@ -510,7 +687,8 @@ impl Runner {
                 id: session,
                 about: live.about.take(),
                 options,
-                fork: live.fork_session,
+                efforts: task.session.take().map(|s| s.efforts).unwrap_or_default(),
+                capabilities: live.capabilities,
             });
             if fork {
                 task.state = State::Ready;
@@ -522,15 +700,30 @@ impl Runner {
                 .task(id)
                 .and_then(|task| task.session.as_ref())
                 .and_then(|session| session.options.iter().find(|option| option.id == config))
-                .and_then(|option| option.current.clone());
-            if current.as_deref() != Some(value.as_str()) {
-                self.choose(id, &config, &value);
+                .map(|option| option.current.clone());
+            let Some(current) = current else { continue };
+            if current.as_deref() != Some(value.as_str())
+                && !self.choose(id, &config, &value)
+                && self.task(id).is_some_and(|t| t.turn.is_some())
+            {
+                self.fail(id, Fail::Session, format!("Cannot restore {config}"));
+                return;
             }
         }
 
         if let Some(live) = self.links.get_mut(id) {
             live.idle_since = Some(Instant::now());
         }
+        if !self.configuring(id) {
+            self.send_pending(id);
+        }
+        self.touch(id);
+        if fork {
+            self.list_dirty = true;
+        }
+    }
+
+    fn send_pending(&mut self, id: &str) {
         // 恢复已有任务只为读取指令时，绝不能重发上一轮的用户消息。
         let pending = self.tasks.get(id).and_then(|task| {
             task.turn.as_ref()?;
@@ -548,10 +741,6 @@ impl Runner {
         } else {
             self.save(id);
         }
-        self.touch(id);
-        if fork {
-            self.list_dirty = true;
-        }
     }
 
     /// 发出 `session/prompt`，这一轮开始。预先建立的会话也要在首次发送时带上回退后的历史。
@@ -568,6 +757,13 @@ impl Runner {
         else {
             return self.fail(id, Fail::Session, String::new());
         };
+        if self.images.contains_key(id) && !self.task(id).is_some_and(|t| t.capabilities().images) {
+            return self.fail(
+                id,
+                Fail::Session,
+                "Session no longer accepts images".to_owned(),
+            );
+        }
         let Some(live) = self.links.get_mut(id) else {
             return;
         };
@@ -632,8 +828,53 @@ impl Runner {
                 }
                 false
             }
+            Update::Mode(mode) => {
+                if let Some(option) = self
+                    .tasks
+                    .get_mut(id)
+                    .and_then(|t| t.session.as_mut())
+                    .and_then(|s| {
+                        s.options
+                            .iter_mut()
+                            .find(|o| o.category.as_deref() == Some("mode"))
+                    })
+                {
+                    option.current = Some(mode.clone());
+                }
+                false
+            }
+            Update::Suggestion(s) => {
+                if let Some(task) = self.tasks.get_mut(id) {
+                    task.suggestion.clone_from(s);
+                }
+                false
+            }
+            Update::Activity {
+                id: key,
+                title,
+                child,
+                finished,
+            } => {
+                if let Some(task) = self.tasks.get_mut(id) {
+                    if !child && let Some(session) = &mut task.session {
+                        session.capabilities.background_tasks = true;
+                    }
+                    let key = (*child, key.clone());
+                    if *finished {
+                        task.activities.remove(&key);
+                    } else if !title.is_empty()
+                        && (task.activities.len() < 128 || task.activities.contains_key(&key))
+                    {
+                        task.activities.insert(key, title.clone());
+                    }
+                }
+                false
+            }
             Update::Usage { used, size } => {
                 if let Some(task) = self.tasks.get_mut(id) {
+                    if let Some(session) = &mut task.session {
+                        session.capabilities.usage = true;
+                    }
                     task.usage = Some((*used, *size));
                 }
                 false
@@ -650,6 +891,23 @@ impl Runner {
             }
             task.updated = now_ms();
         }
+        if matches!(update, Update::Usage { .. }) {
+            self.usages.insert(id.to_owned());
+        } else if let Update::Tool(tool) = update
+            && let Some(at) = self.task(id).and_then(|t| t.timeline.tool_index(&tool.id))
+            && at < previous
+        {
+            self.tools.insert((id.to_owned(), at));
+        } else {
+            self.record_update(id, update, previous);
+            return;
+        }
+        if let Some(live) = self.links.get_mut(id) {
+            live.unsaved.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn record_update(&mut self, id: &str, update: &Update, previous: usize) {
         // 一批事件中只要有结构变化或两条不同的回复，仍走完整刷新。
         if matches!(update, Update::Agent { .. })
             && let Some(at) = self.task(id).and_then(|t| t.timeline.reply_index())

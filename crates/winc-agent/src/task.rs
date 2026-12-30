@@ -97,8 +97,10 @@ pub struct Session {
     pub about: Option<String>,
     /// 配置选项：模型、推理档位、权限模式等。
     pub options: Vec<ConfigOption>,
-    /// agent 是否支持分叉会话。
-    pub fork: bool,
+    /// 仅对确实支持该值的模型恢复推理档位。
+    pub efforts: std::collections::BTreeMap<String, String>,
+    /// 最近握手和会话更新确认的能力。
+    pub capabilities: crate::acp::Capabilities,
 }
 
 /// 一轮的进展。
@@ -128,8 +130,8 @@ pub enum Group {
 impl Group {
     /// 列表里的顺序。
     pub const ALL: [Group; 5] = [
-        Group::Running,
         Group::Waiting,
+        Group::Running,
         Group::Review,
         Group::Failed,
         Group::Earlier,
@@ -174,6 +176,10 @@ pub struct Task {
     pub timeline: Timeline,
     /// 上下文的占用：已用与总量；agent 没有报告时为 `None`。
     pub usage: Option<(u64, u64)>,
+    /// 当前连接的建议，不保存。
+    pub suggestion: String,
+    /// 进行中的子智能体和后台任务。
+    pub activities: std::collections::BTreeMap<(bool, String), String>,
     /// 当前连接报告的命令；不从历史会话恢复。
     pub commands: Vec<crate::acp::SlashCommand>,
     /// 工作目录里相对任务开始时的改动；没有统计过时为 `None`。
@@ -201,6 +207,8 @@ impl Task {
             session: None,
             restart_at: None,
             timeline: Timeline::default(),
+            suggestion: String::new(),
+            activities: Default::default(),
             commands: Vec::new(),
             usage: None,
             changes: None,
@@ -213,6 +221,14 @@ impl Task {
     /// 标题：没有时是「新任务」的占位，由界面按语言给出。
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// 未握手时不假设任何可选能力。
+    pub fn capabilities(&self) -> crate::acp::Capabilities {
+        self.session
+            .as_ref()
+            .map(|s| s.capabilities)
+            .unwrap_or_default()
     }
 
     /// 归入列表里的哪一组。
@@ -316,6 +332,8 @@ impl Task {
             },
             session: value.get("session").and_then(Session::load),
             restart_at,
+            suggestion: String::new(),
+            activities: Default::default(),
             commands: Vec::new(),
             usage: value
                 .get("usage")
@@ -359,6 +377,28 @@ impl Task {
 }
 
 impl Session {
+    pub(crate) fn effort(&self) -> Option<(&str, &ConfigOption)> {
+        use crate::agent_ui::ConfigSemantic;
+        let model = self
+            .options
+            .iter()
+            .find(|o| o.semantic() == ConfigSemantic::Model)?
+            .current
+            .as_deref()?;
+        let effort = self
+            .options
+            .iter()
+            .find(|o| o.semantic() == ConfigSemantic::Effort)?;
+        Some((model, effort))
+    }
+    pub(crate) fn remember_effort(&mut self) {
+        if let Some((model, effort)) = self.effort()
+            && let Some(level) = &effort.current
+        {
+            self.efforts.insert(model.to_owned(), level.clone());
+        }
+    }
+
     /// 会话文件中的写法。
     fn save(&self) -> Json {
         Json::object([
@@ -371,7 +411,16 @@ impl Session {
                 "options",
                 Json::Array(self.options.iter().map(ConfigOption::save).collect()),
             ),
-            ("fork", Json::Bool(self.fork)),
+            (
+                "efforts",
+                Json::Object(
+                    self.efforts
+                        .iter()
+                        .map(|(m, v)| (m.clone(), string(v)))
+                        .collect(),
+                ),
+            ),
+            ("capabilities", self.capabilities.save()),
         ])
     }
 
@@ -384,7 +433,16 @@ impl Session {
                 .iter()
                 .map(ConfigOption::load)
                 .collect(),
-            fork: value.get("fork").and_then(Json::as_bool) == Some(true),
+            efforts: value
+                .get("efforts")
+                .and_then(Json::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect(),
+            capabilities: crate::acp::Capabilities::decode(
+                value.get("capabilities").unwrap_or(value),
+            ),
         })
     }
 }

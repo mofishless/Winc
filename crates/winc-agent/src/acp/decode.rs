@@ -132,6 +132,22 @@ pub fn update(value: &Json) -> Option<Update> {
                     Some(super::SlashCommand {
                         name: name.to_owned(),
                         description: brief(text(command, "description").unwrap_or_default()),
+                        arguments: command
+                            .get("input")
+                            .map(|input| {
+                                list(input, "options")
+                                    .iter()
+                                    .filter_map(|v| v.as_str().or_else(|| text(v, "value")))
+                                    .filter(|s| {
+                                        !s.is_empty()
+                                            && s.len() <= 256
+                                            && !s.contains(char::is_control)
+                                    })
+                                    .take(64)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                         hint: brief(
                             command
                                 .get("input")
@@ -143,12 +159,99 @@ pub fn update(value: &Json) -> Option<Update> {
                 .take(MAX_COMMANDS)
                 .collect(),
         ),
+        "current_mode_update" => Update::Mode(text(value, "currentModeId")?.into()),
+        "prompt_suggestions_update" => Update::Suggestion(
+            list(value, "suggestions")
+                .first()
+                .and_then(|v| list(v, "prompt").first())
+                .and_then(|v| text(v, "text"))
+                .unwrap_or_default()
+                .chars()
+                .take(2000)
+                .collect(),
+        ),
+        "prompt_suggestion" | "prompt_suggestion_update" => Update::Suggestion(
+            text(value, "suggestion")
+                .or_else(|| text(value, "text"))?
+                .chars()
+                .take(2000)
+                .collect(),
+        ),
+        kind @ ("async_task_spawned"
+        | "async_task_progress"
+        | "async_task_state_update"
+        | "background_task_update"
+        | "subagent_update") => Update::Activity {
+            id: ["asyncTaskId", "taskId", "id", "sessionId"]
+                .iter()
+                .find_map(|k| text(value, k))?
+                .into(),
+            title: clip_title(
+                ["title", "name", "description"]
+                    .iter()
+                    .find_map(|k| text(value, k))
+                    .unwrap_or_default(),
+            ),
+            child: kind == "subagent_update",
+            finished: matches!(
+                text(value, "status")
+                    .or_else(|| text(value, "state"))
+                    .or_else(|| value.get("state").and_then(|v| text(v, "state"))),
+                Some("completed" | "failed" | "cancelled" | "stopped" | "ended")
+            ),
+        },
         "usage_update" => Update::Usage {
             used: count(value, "used")?,
             size: count(value, "size")?,
         },
         _ => return None,
     })
+}
+
+impl super::Capabilities {
+    pub(crate) fn decode(result: &Json) -> Self {
+        let caps = result.get("agentCapabilities").unwrap_or(result);
+        let session = caps.get("sessionCapabilities").unwrap_or(caps);
+        let supports = |v: Option<&Json>| {
+            v.is_some_and(|v| {
+                v.as_bool() == Some(true)
+                    || v.as_object().is_some_and(|m| m.is_empty())
+                    || v.get("supported").and_then(Json::as_bool) == Some(true)
+            })
+        };
+        Self {
+            steering: result
+                .get("_meta")
+                .and_then(|m| m.get("steering"))
+                .and_then(|v| v.get("supported"))
+                .and_then(Json::as_bool)
+                == Some(true)
+                || session.get("steering").and_then(Json::as_bool) == Some(true),
+            images: caps
+                .get("promptCapabilities")
+                .and_then(|p| p.get("image"))
+                .and_then(Json::as_bool)
+                == Some(true),
+            fork: supports(session.get("fork")),
+            rollback: supports(session.get("rollback")),
+            background_tasks: supports(session.get("backgroundTasks")),
+            usage: supports(session.get("usage")),
+        }
+    }
+
+    pub(crate) fn save(self) -> Json {
+        Json::object([
+            ("steering", Json::Bool(self.steering)),
+            (
+                "promptCapabilities",
+                Json::object([("image", Json::Bool(self.images))]),
+            ),
+            ("fork", Json::Bool(self.fork)),
+            ("rollback", Json::Bool(self.rollback)),
+            ("backgroundTasks", Json::Bool(self.background_tasks)),
+            ("usage", Json::Bool(self.usage)),
+        ])
+    }
 }
 
 /// 读取初始化的应答。只按 v2 应答的 agent 没有 `agentCapabilities`，返回 `None`。
@@ -163,10 +266,7 @@ pub fn negotiated(result: &Json) -> Option<Negotiated> {
     });
     Some(Negotiated {
         load_session: capabilities.get("loadSession").and_then(Json::as_bool) == Some(true),
-        fork_session: capabilities
-            .get("sessionCapabilities")
-            .and_then(|caps| caps.get("fork"))
-            .is_some_and(|fork| matches!(fork, Json::Object(_)) || fork.as_bool() == Some(true)),
+        capabilities: super::Capabilities::decode(result),
         logins: list(result, "authMethods")
             .iter()
             .filter_map(|method| text(method, "name").map(str::to_owned))
@@ -178,17 +278,25 @@ pub fn negotiated(result: &Json) -> Option<Negotiated> {
 /// 读取新建或恢复会话的应答：会话编号与配置选项。
 pub fn session(result: &Json) -> Option<(String, Vec<ConfigOption>)> {
     let id = text(result, "sessionId")?.to_owned();
+    Some((id, options(result)))
+}
+
+pub(crate) fn options(result: &Json) -> Vec<ConfigOption> {
     let options: Vec<ConfigOption> = list(result, "configOptions")
         .iter()
         .filter_map(option)
         .collect();
     // 旧写法：模型与模式各是一个字段。
-    let options = if options.is_empty() {
-        legacy(result)
-    } else {
-        options
-    };
-    Some((id, options))
+    let mut options = options;
+    for old in legacy(result) {
+        if !options
+            .iter()
+            .any(|o| o.category == old.category || o.id == old.id)
+        {
+            options.push(old);
+        }
+    }
+    options
 }
 
 /// 读取旧写法的 `models` 与 `modes`。
@@ -235,12 +343,15 @@ fn option(value: &Json) -> Option<ConfigOption> {
     let id = text(value, "id")?;
     let values = list(value, "options")
         .iter()
+        .flat_map(|item| {
+            item.get("options")
+                .and_then(Json::as_array)
+                .unwrap_or_else(|| std::slice::from_ref(item))
+        })
         .filter_map(|item| {
             Some(Choice {
                 value: text(item, "value")?.to_owned(),
-                name: text(item, "name")
-                    .map(clip_title)
-                    .unwrap_or_else(|| id.to_owned()),
+                name: clip_title(text(item, "name").or_else(|| text(item, "value"))?),
                 description: text(item, "description").map(clip_title),
             })
         })
@@ -553,7 +664,7 @@ mod tests {
         .unwrap())
         .unwrap();
         assert!(negotiated.load_session);
-        assert!(!negotiated.fork_session);
+        assert!(!negotiated.capabilities.fork);
         assert_eq!(negotiated.logins, ["Login"]);
         assert_eq!(negotiated.about.as_deref(), Some("Agent 1.0"));
         let forked = self::negotiated(
@@ -563,7 +674,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(forked.fork_session);
+        assert!(forked.capabilities.fork);
         assert!(
             self::negotiated(&Json::parse(r#"{"protocolVersion":2,"info":{}}"#).unwrap()).is_none()
         );

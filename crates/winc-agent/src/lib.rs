@@ -11,6 +11,7 @@
 //! - [`supervise`]：看护进程，winc-agent 被强行结束时带走 agent（仅 macOS 与 Linux）。
 
 pub mod acp;
+mod agent_ui;
 pub mod catalog;
 pub mod engine;
 #[cfg(test)]
