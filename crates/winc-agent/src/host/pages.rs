@@ -76,6 +76,19 @@ pub(super) fn reply_copy_text(entries: &[Entry], end: usize) -> Option<String> {
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
+/// 等用户确认的回滚或重跑，以及要回到的那条消息。
+#[derive(Clone, Copy)]
+struct Confirm<'a> {
+    history: &'a History,
+    text: &'a str,
+}
+impl Confirm<'_> {
+    /// 等待确认的是不是点 `kind` 加 `i` 标识的按钮来的，即第 `i` 条消息下面（`user-` 开头）或
+    /// 第 `i` 行结束处（`regenerate-` 开头）的按钮。
+    fn clicked(&self, kind: &str, i: usize) -> bool {
+        self.history.button == format!("{kind}{i}")
+    }
+}
 /// 任务页里每条记录要用到的上下文。
 struct EntryView<'a> {
     entries: &'a [Entry],
@@ -86,6 +99,8 @@ struct EntryView<'a> {
     fork_at: Option<usize>,
     /// 刚复制过、正显示对勾的复制按钮。
     copied: Option<&'a str>,
+    /// 等用户确认的回滚或重跑。确认弹层贴着点过的那个按钮，画在按钮所在的记录旁边。
+    confirm: Option<Confirm<'a>>,
 }
 /// 复制之后按钮上的对勾停留的时间（取自调参）：够看清“已经复制”，又不会让人以为复制按钮
 /// 没了。
@@ -689,16 +704,28 @@ impl Host {
             && task.session.as_ref().is_some_and(|session| session.fork))
         .then_some(last_end)
         .flatten();
+        let can_rewind = t.can_rewind(task)
+            && !self
+                .reviews
+                .get(&t.task)
+                .is_some_and(review::Review::pending);
         let view = EntryView {
             entries,
             editable,
-            can_rewind: t.can_rewind(task)
-                && !self
-                    .reviews
-                    .get(&t.task)
-                    .is_some_and(review::Review::pending),
+            can_rewind,
             fork_at,
             copied: t.copied.as_ref().map(|shown| shown.id.as_str()),
+            // 确认弹层贴着点过的按钮，所以只在这个按钮还在页面上（还能回滚）时才画。
+            confirm: t
+                .history
+                .as_ref()
+                .filter(|_| can_rewind)
+                .and_then(|history| {
+                    let Entry::User { text, .. } = entries.get(history.at)? else {
+                        return None;
+                    };
+                    Some(Confirm { history, text })
+                }),
         };
         // 权限请求和触发它的工具调用算一件事：等批准时工具行由卡片代表；有了结果就并进工具行，
         // 选择写在标题后面，同一件事不占两行。
@@ -951,33 +978,8 @@ impl Host {
         let mut top = vec![muted(&format!("{agent}   ·"))];
         top.extend(self.title_controls(task, t, idle));
         // 点过删除图标时，这一行的下面多一条确认。
-        let confirm = t.confirm_delete.then(|| delete_banner(self.zh)).into_iter();
         let mut header_children = vec![toolbar(top)];
-        header_children.extend(confirm);
-        if view.can_rewind
-            && let Some((i, resend)) = t.history
-            && let Some(Entry::User { text, .. }) = entries.get(i)
-        {
-            let action = if resend {
-                self.tr("重新运行", "Run again")
-            } else {
-                self.tr("回滚", "Roll back")
-            };
-            header_children.push(card(
-                vec![
-                    label(&format!("{} · {}", action, preview(text, 30))),
-                    muted(self.tr(
-                        "将删除这条消息之后的对话。项目文件保留。",
-                        "Later messages will be removed. Project files are kept.",
-                    )),
-                    toolbar(vec![
-                        plain_button("history-cancel", self.tr("取消", "Cancel")),
-                        btn("history-confirm", action, false),
-                    ]),
-                ],
-                false,
-            ));
-        }
+        header_children.extend(t.confirm_delete.then(|| delete_banner(self.zh)));
         let header = obj([
             ("type", s("box")),
             ("id", s("header")),
@@ -1208,15 +1210,15 @@ impl Host {
             }
             let mut bar = vec![];
             let mut extra = vec![];
-            if fresh || (task.timeline.entries().is_empty() && task.turn.is_none()) {
-                bar.push(select(
-                    "agent",
-                    self.available.iter().map(|a| s(a.name)).collect(),
-                    self.available.iter().position(|a| a.id == task.agent),
-                    self.tr("智能体", "Agent"),
-                    "winc:generate",
-                ));
-            }
+            // Agent 选择器一直留在输入框工具栏里。已有对话切换后会在下一条消息发送时
+            // 把本地时间线作为上下文交给新的 agent。
+            bar.push(select(
+                "agent",
+                self.available.iter().map(|a| s(a.name)).collect(),
+                self.available.iter().position(|a| a.id == task.agent),
+                self.tr("切换智能体", "Switch agent"),
+                "winc:generate",
+            ));
             if let Some(session) = &task.session {
                 for (i, o) in session.options.iter().enumerate() {
                     if o.values.is_empty() {
@@ -1242,7 +1244,11 @@ impl Host {
                         "thought_level" => t.width >= 680,
                         _ => false,
                     };
-                    if visible && current.is_some() && bar.len() < 2 {
+                    let visible_configs = bar
+                        .iter()
+                        .filter(|node| text(node, "id").is_some_and(|id| id.starts_with("config-")))
+                        .count();
+                    if visible && current.is_some() && visible_configs < 2 {
                         bar.push(menu);
                     } else {
                         extra.push(toolbar(vec![muted(name), spacer(), menu]));
@@ -1645,6 +1651,39 @@ impl Host {
             false => icon(id, tip, "winc:copy", false),
         }
     }
+    /// 回滚或重跑的确认：悬浮在点过的那个按钮上方，左沿与按钮对齐，跟着按钮在对话里的位置走；
+    /// 上方放不下时改到按钮下方。
+    fn confirm_popover(&self, confirm: &Confirm<'_>) -> Json {
+        let action = if confirm.history.resend {
+            self.tr("重新运行", "Run again")
+        } else {
+            self.tr("回滚", "Roll back")
+        };
+        obj([
+            ("type", s("box")),
+            ("id", s("history-popover")),
+            ("float", s("auto")),
+            ("floatAnchor", s(&confirm.history.button)),
+            ("floatAlign", s("start")),
+            ("maxWidth", num(300.)),
+            ("pad", num(14.)),
+            ("gap", num(10.)),
+            (
+                "children",
+                arr(vec![
+                    label(&format!("{} · {}", action, preview(confirm.text, 30))),
+                    muted(self.tr(
+                        "将删除这条消息之后的对话。项目文件保留。",
+                        "Later messages will be removed. Project files are kept.",
+                    )),
+                    toolbar(vec![
+                        plain_button("history-cancel", self.tr("取消", "Cancel")),
+                        btn("history-confirm", action, false),
+                    ]),
+                ]),
+            ),
+        ])
+    }
     /// 文件的按钮：显示相对工作目录的写法，前面可带「差异」这样的 `prefix`，悬停提示给出完整路径。
     fn file_button(&self, id: &str, prefix: &str, path: &str, cwd: &Path) -> Json {
         chip(id, &format!("{prefix}{}", paths::relative(path, cwd)), path)
@@ -1661,6 +1700,11 @@ impl Host {
     ) {
         match e {
             Entry::User { text, at } => {
+                // 确认弹层贴着这条消息下面的按钮。操作行平时只在悬停时显示，等确认期间一直
+                // 显示：指针移到弹层上之后它也不收起，弹层才有稳定的锚点。
+                let confirm = view
+                    .confirm
+                    .filter(|c| c.clicked("user-rerun-", i) || c.clicked("user-rollback-", i));
                 let meta = toolbar(vec![
                     spacer(),
                     muted(&format!("{} · {}", clock::stamp(*at), self.tr("你", "You"))),
@@ -1707,19 +1751,26 @@ impl Host {
                         false,
                     ));
                 }
-                let actions = obj([
+                let mut row = vec![
                     ("type", s("box")),
                     ("direction", s("row")),
                     ("style", s("toolbar")),
                     ("gap", num(4.)),
-                    ("reveal", s("previous")),
-                    ("children", arr(actions)),
-                ]);
+                ];
+                if confirm.is_none() {
+                    row.push(("reveal", s("previous")));
+                }
+                row.push(("children", arr(actions)));
+                let actions = Json::object(row);
                 log.push(obj([
                     ("type", s("box")),
                     ("gap", num(4.)),
                     ("children", arr(vec![meta, bubble, actions])),
                 ]));
+                // 弹层排在操作行之后：前端按顺序登记锚点，悬浮层要排在它锚定的控件后面才找得到。
+                if let Some(confirm) = confirm {
+                    log.push(self.confirm_popover(&confirm));
+                }
             }
             Entry::Agent { text } => log.push(reply(i, text)),
             // 思考是散文，按正文显示成次要颜色；标题带上第一句，不展开也能认出是哪一段。
@@ -1882,13 +1933,15 @@ impl Host {
                         false,
                     ));
                 }
+                // 按钮的标识跟着这一行的位置走：同一轮可能不止一行结束，各行的按钮要分得开，
+                // 确认弹层也才知道贴着哪一行。
                 if view.can_rewind
-                    && let Some(user) = view.entries[..i]
+                    && view.entries[..i]
                         .iter()
-                        .rposition(|entry| matches!(entry, Entry::User { .. }))
+                        .any(|entry| matches!(entry, Entry::User { .. }))
                 {
                     actions.push(icon(
-                        &format!("regenerate-{user}"),
+                        &format!("regenerate-{i}"),
                         self.tr("重新生成回复", "Regenerate reply"),
                         "winc:restart",
                         false,
@@ -1897,6 +1950,10 @@ impl Host {
                 actions.push(muted(&format!("{reason} · {duration}")));
                 actions.push(muted(&time));
                 log.push(toolbar(actions));
+                // 弹层排在它锚定的按钮之后：前端按顺序登记锚点，悬浮层要排在控件后面才找得到。
+                if let Some(confirm) = view.confirm.filter(|c| c.clicked("regenerate-", i)) {
+                    log.push(self.confirm_popover(&confirm));
+                }
             }
             Entry::Note { note, detail } => {
                 let name = match note {

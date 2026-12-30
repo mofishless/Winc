@@ -453,37 +453,56 @@ impl Runner {
             .is_some_and(|live| drive::settling(live) || live.command_deadline.is_some())
     }
 
-    /// 第一条消息发出前可以切换智能体或工作树，原先预先建立的会话随之失效。
+    /// 更换任务使用的 agent 或工作目录。
+    ///
+    /// ACP 没有跨 agent 迁移会话的通用接口。已有对话会保留在本地时间线里，
+    /// 下次发送消息时由 `drive` 把这段历史作为上下文带给新的 agent。
     pub fn prepare(&mut self, id: &str, agent: &str, cwd: &Path) -> bool {
-        let Some(task) = self.tasks.get_mut(id) else {
+        if !self.starts.contains_key(agent) {
             return false;
+        }
+        let mut connect = true;
+        let changed = {
+            let Some(task) = self.tasks.get_mut(id) else {
+                return false;
+            };
+            // 正在执行工具调用时不能中途替换连接，否则权限请求和这一轮的结果会丢失。
+            if !self.claims.contains_key(id)
+                || task.elsewhere
+                || task.archived
+                || task.turn.is_some()
+                || !matches!(task.state, State::Ready | State::Failed { .. })
+            {
+                return false;
+            }
+            if task.agent == agent && task.cwd == cwd {
+                false
+            } else {
+                // 选择智能体即连接。只切换目录时，已经启动的智能体才需要重连。
+                connect = task.agent != agent || self.links.contains_key(id);
+                let had_history = !task.timeline.entries().is_empty();
+                task.agent = agent.to_owned();
+                task.cwd = cwd.to_path_buf();
+                // 新 agent 无法加载旧 agent 的 ACP session。让下一条消息带上已有时间线，
+                // 同时保留时间线本身，页面上的对话不会闪回或丢失。
+                task.session = None;
+                task.restart_at = had_history.then_some(task.timeline.entries().len());
+                task.usage = None;
+                task.commands.clear();
+                task.state = State::Ready;
+                true
+            }
         };
-        if !self.starts.contains_key(agent)
-            || !self.claims.contains_key(id)
-            || task.elsewhere
-            || task.archived
-            || task.turn.is_some()
-            || !task.timeline.entries().is_empty()
-            || task.restart_at.is_some()
-        {
+        if !changed {
+            // 没有更换也算一次选定：会话不可用时在这里连上。
+            self.activate(id);
             return false;
         }
-        if task.agent == agent && task.cwd == cwd {
-            self.activate(id);
-            return true;
-        }
-        // 选择智能体即连接。只切换目录时，已经启动的智能体才需要重连。
-        let restart = task.agent != agent || self.links.contains_key(id);
-        task.agent = agent.to_owned();
-        task.cwd = cwd.to_path_buf();
-        task.session = None;
-        task.usage = None;
-        task.commands.clear();
-        task.state = State::Ready;
         self.drop_link(id);
         self.touch(id);
         self.save(id);
-        if restart {
+        self.list_dirty = true;
+        if connect {
             self.activate(id);
         }
         true

@@ -1602,6 +1602,330 @@ fn text_icon_and_box_pad() {
     delete_for_test(&dir).unwrap();
 }
 
+/// 悬浮弹层贴着锚点：默认两者的右沿对齐，`floatAlign` 为 `start` 时左沿对齐，锚点在正文列的
+/// 最右边、放不下时整块左移。`float` 为 `above` 时只画在锚点上方，上方不够高就压扁；为 `auto`
+/// 时上方放得下仍在上方，放不下改画到锚点下方。
+#[test]
+fn float_popover_follows_its_anchor() {
+    /// 锚点按钮在它那一行里的位置。
+    #[derive(Clone, Copy)]
+    enum Place {
+        Left,
+        Middle,
+        Right,
+    }
+    let (mut app, dir) = page_app("plugin-float");
+    app.frame.renderer = Some(offscreen(&app, (900., 600.), 1.));
+    // 一行控件，按钮在 `place` 说的地方：占满剩余宽度的空白把它挤到中间或最右边。
+    let line = |place: Place| {
+        let button = node("button", &[("id", text("target")), ("text", text("Go"))]);
+        let children = match place {
+            Place::Left => vec![button],
+            Place::Middle => vec![node("box", &[]), button, node("box", &[])],
+            Place::Right => vec![node("box", &[]), button],
+        };
+        node(
+            "box",
+            &[
+                ("direction", text("row")),
+                ("children", Json::Array(children)),
+            ],
+        )
+    };
+    let popover = |float: &str, start: bool| {
+        let mut fields = vec![
+            ("id", text("pop")),
+            ("float", text(float)),
+            ("floatAnchor", text("target")),
+            ("maxWidth", Json::Number(160.)),
+            (
+                "children",
+                Json::Array(vec![
+                    node("text", &[("text", text("Sure?"))]),
+                    node("button", &[("id", text("ok")), ("text", text("OK"))]),
+                ]),
+            ),
+        ];
+        if start {
+            fields.push(("floatAlign", text("start")));
+        }
+        node("box", &fields)
+    };
+    // `filler` 行说明把锚点行推到页面中间；为 0 时锚点行就是页面的第一行。锚点和弹层放在同一个
+    // 顶层节点里：锚点是按块登记的，弹层只能找到同一个块里排在它前面的控件。
+    let show = |app: &mut App, filler: usize, place: Place, float: &str, start: bool| {
+        let mut nodes: Vec<Json> = (0..filler)
+            .map(|_| node("text", &[("text", text("Earlier message."))]))
+            .collect();
+        nodes.push(line(place));
+        nodes.push(popover(float, start));
+        render_nodes(app, vec![node("box", &[("children", Json::Array(nodes))])]);
+        paint(app);
+    };
+    let rects = |app: &App| {
+        let target = agent_hit(app, "target").expect("锚点按钮");
+        let (pop, _) = app.hits.page_popovers.last().expect("悬浮弹层");
+        (target, *pop)
+    };
+    // 正文列的右沿：按钮在行最右边时的位置。
+    show(&mut app, 0, Place::Right, "auto", false);
+    let (far_right, _) = rects(&app);
+
+    // 锚点在行的中间，两边都放得下：弹层完整地画在它上方，下沿离锚点 6 像素；默认右沿对齐，
+    // `floatAlign` 为 `start` 时左沿对齐。
+    show(&mut app, 10, Place::Middle, "auto", false);
+    let (target, pop) = rects(&app);
+    assert_eq!(pop.right(), target.right(), "默认右沿对齐");
+    assert_eq!((target.y - pop.bottom()).abs(), 6.0, "画在锚点上方");
+    let whole = pop.h;
+    assert!(whole > 40., "弹层没有被压扁：{whole}");
+    show(&mut app, 10, Place::Middle, "auto", true);
+    let (target, pop) = rects(&app);
+    assert_eq!((pop.x, pop.w, pop.h), (target.x, 160., whole), "左沿对齐");
+
+    // 贴着正文列边上的控件：左对齐的弹层在列的最左边时与按钮对齐，在列的最右边时放不下，整块
+    // 左移，右沿停在列的右沿。
+    show(&mut app, 10, Place::Left, "auto", true);
+    let (target, pop) = rects(&app);
+    assert_eq!(pop.x, target.x, "左沿对齐");
+    show(&mut app, 10, Place::Right, "auto", true);
+    let (target, pop) = rects(&app);
+    assert_eq!(
+        (pop.right(), pop.x),
+        (far_right.right(), far_right.right() - 160.),
+        "右边放不下，整块左移：{pop:?} {target:?}"
+    );
+    assert!(pop.x < target.x);
+    // 右对齐的弹层照旧贴着按钮右沿，哪怕伸出正文列的左边。
+    show(&mut app, 10, Place::Left, "auto", false);
+    let (target, pop) = rects(&app);
+    assert_eq!(pop.right(), target.right());
+
+    // 锚点是页面的第一行，上方放不下：`above` 压扁了也留在上方，`auto` 改到锚点下方。
+    show(&mut app, 0, Place::Left, "above", true);
+    let (target, pop) = rects(&app);
+    assert!(
+        pop.bottom() <= target.y && pop.h < whole,
+        "above 留在上方：{pop:?}"
+    );
+    show(&mut app, 0, Place::Left, "auto", true);
+    let (target, pop) = rects(&app);
+    assert!(pop.y >= target.bottom(), "auto 改到锚点下方：{pop:?}");
+    assert!(
+        (pop.h - whole).abs() <= 1.0,
+        "改到下方后仍是完整高度：{pop:?}"
+    );
+    assert_eq!(pop.x, target.x);
+
+    // 弹层盖住了锚点上面一行的按钮：点被盖住的按钮什么也不发给插件，点弹层里的按钮才发给插件。
+    let mut covered = vec![
+        node(
+            "button",
+            &[("id", text("covered")), ("text", text("Under"))],
+        ),
+        line(Place::Left),
+        popover("auto", true),
+    ];
+    covered.extend((0..10).map(|_| node("text", &[("text", text("Earlier message."))])));
+    covered.rotate_right(10);
+    render_nodes(
+        &mut app,
+        vec![node("box", &[("children", Json::Array(covered))])],
+    );
+    paint(&mut app);
+    let pop = rects(&app).1;
+    let covered = agent_hit(&app, "covered").expect("被盖住的按钮");
+    let ok = agent_hit(&app, "ok").expect("弹层里的按钮");
+    assert!(
+        pop.y <= covered.y
+            && pop.bottom() >= covered.bottom()
+            && pop.x <= covered.x
+            && pop.right() >= covered.right(),
+        "弹层盖住了上面的按钮：{pop:?} {covered:?}"
+    );
+    assert!(pop.y <= ok.y && ok.bottom() <= pop.bottom());
+    // 「OK」正压在被盖住按钮的中间：点这里点的是「OK」。点被盖住按钮露在「OK」外面的那一角，
+    // 什么也不发给插件。
+    let centre = (covered.x + covered.w / 2., covered.y + covered.h / 2.);
+    assert!(
+        ok.x <= centre.0 && centre.0 <= ok.right() && ok.y <= centre.1 && centre.1 <= ok.bottom(),
+        "「OK」压在被盖住的按钮上：{ok:?} {centre:?}"
+    );
+    app.code_fake_sent("acme.a");
+    let corner = (covered.x + 3., covered.y + 3.);
+    assert!(ok.x > corner.0, "{ok:?} {corner:?}");
+    click(&mut app, corner);
+    let sent = app.code_fake_sent("acme.a");
+    assert!(
+        sent.iter().all(|m| !m.contains("winc/click")),
+        "点弹层里没有控件的地方不发给插件：{sent:?}"
+    );
+    click(&mut app, centre);
+    let sent = app.code_fake_sent("acme.a");
+    assert!(
+        sent.iter()
+            .any(|m| m.contains("winc/click") && m.contains("\"ok\""))
+            && sent.iter().all(|m| !m.contains("covered")),
+        "点弹层里的按钮发给插件，被盖住的按钮不点：{sent:?}"
+    );
+    delete_for_test(&dir).unwrap();
+}
+
+/// 可选的跨进程页面验收：回滚和重跑的确认是贴着点过的那个按钮的悬浮层，不在页面顶部。数据来自
+/// `winc-agent` 的 `title_states_for_wide_and_narrow_windows` 和
+/// `confirm_popover_fixtures_for_a_long_conversation`。
+#[test]
+#[ignore = "requires WINC_AGENT_FIXTURES from winc-agent"]
+fn agent_confirm_fixtures() {
+    let dir = std::path::PathBuf::from(std::env::var_os("WINC_AGENT_FIXTURES").unwrap());
+    let (mut app, root) = page_app("agent-confirm");
+    let hit = |app: &App, id: &str| agent_hit(app, id).unwrap_or_else(|| panic!("缺少 {id}"));
+    let popover = |app: &App| {
+        assert_eq!(app.hits.page_popovers.len(), 1, "只有一个确认弹层");
+        app.hits.page_popovers[0].0
+    };
+    let inside = |app: &App, pop: Rect| {
+        let area = app.page_area(app.editor.active().unwrap().id);
+        assert!(
+            pop.x >= area.x && pop.right() <= area.right(),
+            "弹层在页面内：{pop:?} {area:?}"
+        );
+        let (cancel, confirm) = (hit(app, "history-cancel"), hit(app, "history-confirm"));
+        assert!(cancel.right() <= confirm.x, "取消在确认左边");
+        assert!(
+            pop.x <= cancel.x
+                && confirm.right() <= pop.right()
+                && pop.y <= cancel.y
+                && confirm.bottom() <= pop.bottom() + 0.5,
+            "按钮在弹层里：{pop:?} {cancel:?} {confirm:?}"
+        );
+    };
+    // 回复下面：每一档宽度下弹层都在「重新生成回复」上方 6 像素处，左沿与按钮对齐。没有等待
+    // 确认的页面没有弹层，自己消息下面的操作行也要悬停才显示。
+    for width in [310, 390, 480, 940] {
+        agent_fixture(&mut app, &dir, &format!("title-{width}"), width, "archive");
+        assert!(
+            app.hits.page_popovers.is_empty(),
+            "title-{width}: 没有等待确认时没有弹层"
+        );
+        assert!(
+            agent_hit(&app, "user-rerun-0").is_none(),
+            "title-{width}: 操作行悬停才显示"
+        );
+        let name = format!("history-{width}");
+        agent_fixture(&mut app, &dir, &name, width, "archive");
+        let (button, pop) = (hit(&app, "regenerate-1"), popover(&app));
+        assert_eq!(button.y - pop.bottom(), 6.0, "{name}: 弹层在按钮上方");
+        assert_eq!(pop.x, button.x, "{name}: 左沿与按钮对齐");
+        inside(&app, pop);
+        // 自己的消息下面：点「从此处重新运行」之后操作行一直显示，弹层贴着按钮上方；窄窗口里
+        // 弹层折成三行高，这一行离页面顶部又近，上方放不下就改到按钮下方，高度不变。
+        let name = format!("rerun-{width}");
+        agent_fixture(&mut app, &dir, &name, width, "archive");
+        let (button, pop) = (hit(&app, "user-rerun-0"), popover(&app));
+        assert!(
+            (button.y - pop.bottom()).abs() == 6.0 || pop.y >= button.bottom(),
+            "{name}: 弹层贴着按钮上方或下方：{pop:?} {button:?}"
+        );
+        assert!(
+            pop.x <= button.x && pop.right() >= button.right(),
+            "{name}: 弹层盖住按钮上方：{pop:?} {button:?}"
+        );
+        inside(&app, pop);
+    }
+    // 长对话：锚点滚出视野时没有弹层。滚到顶部后，最旧一轮的弹层画在按钮上方；把这一行滚到
+    // 紧贴标题下面时上方放不下，弹层改到按钮下方，仍是完整高度。
+    agent_fixture(&mut app, &dir, "history-long-35", 940, "archive");
+    let whole = popover(&app).h;
+    // 点弹层里的「重新运行」，发给插件的就是它。
+    let confirm = hit(&app, "history-confirm");
+    app.code_fake_sent("acme.a");
+    click(
+        &mut app,
+        (confirm.x + confirm.w / 2., confirm.y + confirm.h / 2.),
+    );
+    let sent = app.code_fake_sent("acme.a");
+    assert!(
+        sent.iter()
+            .any(|m| m.contains("winc/click") && m.contains("history-confirm")),
+        "{sent:?}"
+    );
+    agent_fixture(&mut app, &dir, "history-long-2", 940, "archive");
+    assert!(
+        app.hits.page_popovers.is_empty(),
+        "锚点不在视野里时没有弹层"
+    );
+    let doc = app.editor.active().unwrap().id;
+    let area = app.page_area(doc);
+    let over = (area.x + area.w / 2., area.y + area.h / 2.);
+    app.scroll_page_boxes(doc, over, f32::MAX);
+    paint(&mut app);
+    let (button, pop) = (hit(&app, "regenerate-2"), popover(&app));
+    assert!(
+        pop.bottom() <= button.y,
+        "滚到顶部后画在按钮上方：{pop:?} {button:?}"
+    );
+    assert!((pop.h - whole).abs() <= 1.0, "完整高度：{} {whole}", pop.h);
+    shoot_if_asked(&mut app, "history-long-2-top");
+    let header = hit(&app, "archive");
+    app.scroll_page_boxes(doc, over, header.bottom() + 14. - button.y);
+    paint(&mut app);
+    let (button, pop) = (hit(&app, "regenerate-2"), popover(&app));
+    assert!(
+        pop.y >= button.bottom(),
+        "上方放不下，改到按钮下方：{pop:?} {button:?}"
+    );
+    assert!(
+        (pop.h - whole).abs() <= 1.0,
+        "改到下方后仍是完整高度：{pop:?}"
+    );
+    inside(&app, pop);
+    shoot_if_asked(&mut app, "history-long-2-flipped");
+    // 回到对话底部，再放大一倍渲染（Retina 屏幕）：位置按逻辑像素算，关系不变。
+    app.scroll_page_boxes(doc, over, f32::MIN);
+    paint(&mut app);
+    agent_scaled(
+        &mut app,
+        &dir,
+        "history-long-35",
+        940,
+        "archive",
+        "history-long-35-2x",
+        2.,
+    );
+    let (button, pop) = (hit(&app, "regenerate-35"), popover(&app));
+    assert_eq!(
+        (button.y - pop.bottom(), pop.x - button.x),
+        (6.0, 0.0),
+        "放大一倍：{pop:?} {button:?}"
+    );
+    inside(&app, pop);
+    // 深色配色和英文下位置关系不变。
+    app.apply_theme(winc_config::ThemeChoice::Dark);
+    for name in [
+        "history-940",
+        "rerun-940",
+        "history-long-35",
+        "history-long-en-35",
+        "history-long-en-2",
+    ] {
+        agent_page(
+            &mut app,
+            &dir,
+            name,
+            940,
+            "archive",
+            &format!("{name}-dark"),
+        );
+        if name.ends_with("-2") {
+            assert!(app.hits.page_popovers.is_empty(), "{name}: 锚点不在视野里");
+        } else {
+            inside(&app, popover(&app));
+        }
+    }
+    delete_for_test(&root).unwrap();
+}
+
 /// 可选的跨进程页面验收。使用 `winc-agent` 的 `composer_states_for_wide_and_narrow_windows` 生成数据。
 #[test]
 #[ignore = "requires WINC_AGENT_FIXTURES from winc-agent"]

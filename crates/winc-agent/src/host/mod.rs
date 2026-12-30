@@ -63,8 +63,8 @@ struct Tab {
     rename: Option<String>,
     /// 删除图标点过一次，等用户确认。
     confirm_delete: bool,
-    /// 等待确认的消息位置及是否重发。
-    history: Option<(usize, bool)>,
+    /// 等用户确认的回滚或重跑。
+    history: Option<History>,
     /// 刚复制过的消息按钮，正显示着对勾。
     copied: Option<Copied>,
     save_at: Option<std::time::Instant>,
@@ -72,6 +72,16 @@ struct Tab {
     auto: bool,
     previous: Vec<Json>,
     title: String,
+}
+/// 等用户确认的回滚或重跑。
+struct History {
+    /// 要回到的消息在对话记录里的位置。
+    at: usize,
+    /// 确认后是否立即重发这条消息。
+    resend: bool,
+    /// 点的是哪个按钮：「重新生成回复」「从此处重新运行」或「回滚到这里」之一的标识。确认弹层
+    /// 贴着它显示，所以记下的是按钮本身，而不只是它所在的消息。
+    button: String,
 }
 /// 刚复制过的按钮：标识、原来的悬停提示和换回原图标的时刻。
 struct Copied {
@@ -95,6 +105,8 @@ struct Host {
     next: u64,
     editor_request: Option<(u64, Option<String>)>,
     reviews: BTreeMap<String, review::Review>,
+    /// 这次事件把等待中的确认收掉了（页面上的确认弹层要撤掉）的任务页标签号，处理完事件后重画。
+    dismissed: Option<u64>,
     out: Vec<Json>,
 }
 impl Host {
