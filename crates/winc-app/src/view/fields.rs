@@ -67,7 +67,7 @@ fn wrap_area_field(
     let widths = grapheme_widths(frame, font, &display);
     wrap_display(
         widths.into_iter(),
-        field.path_chips || field.image_chips,
+        false,
         width,
         Some(&mut field.view),
         display,
@@ -78,12 +78,7 @@ fn wrap_area_field(
 
 fn units(text: &str, chips: bool) -> impl Iterator<Item = (usize, &str)> {
     let mut refs = chips
-        .then(|| {
-            let mut spans: Vec<_> = winc_config::plugin::path_chips(text).collect();
-            spans.extend(winc_config::plugin::image_chips(text));
-            spans.sort_by_key(|span| span.start);
-            spans
-        })
+        .then(|| winc_config::plugin::path_chips(text))
         .into_iter()
         .flatten()
         .peekable();
@@ -139,7 +134,7 @@ fn wrap_display(
             continue;
         }
         let first = grapheme.chars().next().unwrap_or(' ');
-        let chip = chips && (grapheme.starts_with("@\"") || grapheme.starts_with("[Image #"));
+        let chip = chips && grapheme.starts_with("@\"");
         if chip || previous.is_some_and(|p| winc_core::wrap::can_break(p, first)) {
             opportunity = Some(all.len() - 1);
         }
@@ -332,7 +327,6 @@ pub(super) fn draw_area_field(
     let (from, to) = field.selection();
     let view = &mut field.view;
     view.chip_buttons.clear();
-    view.chip_hits.clear();
     let band = |row: u32| Rect::new(area.x, top + row as f32 * AREA_LINE, area.w, AREA_LINE);
 
     if display.is_empty() {
@@ -388,8 +382,7 @@ pub(super) fn draw_area_field(
             let baseline = ui_baseline(app, line, font.size);
             let command_len = wrap.command_end.saturating_sub(start).min(segment.len());
             let paths = field.path_chips && segment.contains("@\"");
-            let images = field.image_chips && segment.contains("[Image #");
-            if command_len > 0 || paths || images {
+            if command_len > 0 || paths {
                 let mut x = area.x;
                 let mut begin = command_len;
                 if command_len > 0 {
@@ -401,12 +394,7 @@ pub(super) fn draw_area_field(
                     frame.text(font, (x + left, baseline), command, p.accent, area);
                     x += w;
                 }
-                let mut spans: Vec<_> = winc_config::plugin::path_chips(segment)
-                    .filter(|_| paths)
-                    .collect();
-                spans.extend(winc_config::plugin::image_chips(segment).filter(|_| images));
-                spans.sort_by_key(|span| span.start);
-                for span in spans {
+                for span in winc_config::plugin::path_chips(segment).filter(|_| paths) {
                     x = frame.text(
                         font,
                         (x, baseline),
@@ -417,18 +405,10 @@ pub(super) fn draw_area_field(
                     let token = &segment[span.clone()];
                     let w = chip_width(frame, font, token, area.w);
                     let rect = Rect::new(x, line.y, w, line.h);
-                    let button = if token.starts_with("[Image #") {
-                        draw_image_chip(app, frame, rect, area, font, token)
-                    } else {
-                        draw_path_chip(app, frame, rect, area, font, token)
-                    };
+                    let button = draw_path_chip(app, frame, rect, area, font, token);
                     if pl == 0 {
-                        view.chip_buttons.extend(
-                            (!token.starts_with("[Image #"))
-                                .then_some((button, start + span.start..start + span.end)),
-                        );
-                        view.chip_hits
-                            .push((rect, start + span.start..start + span.end));
+                        view.chip_buttons
+                            .push((button, start + span.start..start + span.end));
                     }
                     begin = span.end;
                     x += w;
@@ -760,50 +740,11 @@ fn grapheme_widths(frame: &mut Frame<'_>, font: Font, text: &str) -> Vec<f32> {
 }
 
 fn chip_name(token: &str) -> &str {
-    if token.starts_with("[Image #") {
-        return token.trim_matches(['[', ']']);
-    }
     let path = &token[2..token.len() - 1];
     path.trim_end_matches('/')
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(path)
-}
-
-fn draw_image_chip(
-    app: &App,
-    frame: &mut Frame<'_>,
-    rect: Rect,
-    clip: Rect,
-    font: Font,
-    token: &str,
-) -> Rect {
-    let p = &app.palette;
-    let band = rect.inset(2., 0.5);
-    let clip = band.intersect(clip);
-    frame.rect_clipped(band, 4., p.accent.alpha(0.12), clip);
-    frame.stroke_rounded(
-        band.inset(0.5, 0.5),
-        3.5,
-        cpui_render::StrokeStyle::new(1.),
-        p.accent.alpha(0.45),
-        clip,
-    );
-    let label = fit(
-        frame,
-        chip_name(token),
-        font.size - 1.,
-        (rect.w - 10.).max(0.),
-        true,
-    );
-    frame.text(
-        Font::ui(font.size - 1.),
-        (band.x + 5., ui_baseline(app, band, font.size - 1.)),
-        &label,
-        p.accent,
-        clip,
-    );
-    Rect::default()
 }
 
 fn chip_width(frame: &mut Frame<'_>, font: Font, token: &str, width: f32) -> f32 {

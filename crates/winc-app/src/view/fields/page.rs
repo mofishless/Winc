@@ -11,7 +11,6 @@ impl FieldLines {
         Self {
             font,
             path_chips: false,
-            image_chips: false,
             preedit: None,
             widths: Default::default(),
             spans: None,
@@ -41,14 +40,11 @@ impl FieldLines {
         let composing = preedit.map_or("", |(_, _, text)| text);
         // 标签变化会改变宽度或编辑边界，不能复用片段内部的旧折行。
         if self.path_chips
-            || self.image_chips
             || (field.path_chips && field.text().contains("@\""))
-            || (field.image_chips && field.text().contains("[Image #"))
             || self.wrap.command_end != command_end
         {
             *self = Self::empty(self.font);
             self.path_chips = field.path_chips && field.text().contains("@\"");
-            self.image_chips = field.image_chips && field.text().contains("[Image #");
         }
         let unchanged = unchanged && self.wrap.lines() > 0;
         let old = &mut self.wrap;
@@ -146,7 +142,7 @@ impl FieldLines {
         } else {
             batch
         };
-        let len = if self.path_chips || self.image_chips || rest.len() <= batch {
+        let len = if self.path_chips || rest.len() <= batch {
             rest.len()
         } else {
             rest.grapheme_indices(true)
@@ -168,12 +164,6 @@ impl FieldLines {
                         chip_width(frame, self.font, &shown[span.clone()], width);
                 }
             }
-            if self.image_chips {
-                for span in winc_config::plugin::image_chips(shown) {
-                    self.widths[start + span.start] =
-                        chip_width(frame, self.font, &shown[span.clone()], width);
-                }
-            }
             let widths = units(shown, self.path_chips).map(|(at, unit)| {
                 let (left, right) = command_padding(start + at, unit, wrap.command_end);
                 left + self.widths[start + at] + right
@@ -183,7 +173,7 @@ impl FieldLines {
             let mut remaining = self.needed.saturating_sub(wrap.lines());
             part = wrap_display(
                 widths,
-                self.path_chips || self.image_chips,
+                self.path_chips,
                 width,
                 self.preedit.is_some().then_some(&mut local),
                 shown.to_owned(),
@@ -295,7 +285,7 @@ impl FieldLines {
                 let end = wrap.row_starts.get(row + 1).unwrap_or(wrap.end);
                 let text = &wrap.display[start..end];
                 let mut x = 0.0;
-                for (at, unit) in units(text, self.path_chips || self.image_chips) {
+                for (at, unit) in units(text, self.path_chips) {
                     if let Some(p) = pos(start + at) {
                         view.stops.push((p, x));
                         view.rows.push(row as u32);

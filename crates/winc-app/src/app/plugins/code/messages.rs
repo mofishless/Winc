@@ -12,6 +12,7 @@ use super::asks::{self, Ask};
 use super::assets::{self, MAX_ASSETS};
 use super::badges::{self, BadgeUpdate};
 use super::commands;
+use super::commit;
 use super::diagnostics::{self, DiagnosticsUpdate};
 use super::diffs;
 use super::files;
@@ -138,6 +139,10 @@ const NOTIFICATIONS: &[(&str, Handler)] = &[
     ("winc/setDecorations", annotations::set_decorations),
     ("winc/setDiagnostics", diagnostics::set_diagnostics),
     ("winc/setGhostText", super::ghost::set_ghost_text),
+    (
+        "winc/setEditSuggestion",
+        super::edit_suggestion::set_edit_suggestion,
+    ),
 ];
 
 /// 读取一条插件发来的请求的参数的函数。
@@ -150,6 +155,7 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/getEditor", get_editor),
     ("winc/applyEdit", apply_edit),
     ("winc/setSelection", selection::set_selection),
+    ("winc/scrollEditor", selection::scroll_editor),
     ("winc/run", host::run),
     ("winc/openTerminal", terminals::open),
     ("winc/terminalOutput", terminals::output),
@@ -175,6 +181,7 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/chooseFile", asks::choose_file),
     ("winc/showDiff", diffs::show_diff),
     ("winc/openFolder", folders::open_folder),
+    ("winc/showPage", super::show_page::show_page),
     ("winc/getSymbols", symbols::get_symbols),
     ("winc/getSecret", secrets::get_secret),
     ("winc/getProjects", projects::get_projects),
@@ -184,6 +191,8 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/runCommand", commands::run_command),
     ("winc/sendKeys", commands::send_keys),
     ("winc/getKeymap", commands::get_keymap),
+    ("winc/getCommitMessage", commit::get),
+    ("winc/setCommitMessage", commit::set),
 ];
 
 mod capabilities;
@@ -235,9 +244,9 @@ pub(super) enum Reason {
     SelectionOutside(&'static str),
     /// `winc/putImage` 的图片超过上限，值为图片的字节数和上限。
     ImageTooLarge { length: usize, limit: usize },
-    /// `winc/setGhostText` 的建议文字超过上限，值为字节数和上限。
+    /// 幽灵文本或编辑建议超过上限，值为字节数和上限。
     GhostTooLarge { length: usize, limit: usize },
-    /// `winc/setGhostText` 的建议行数超过上限，值为行数和上限。
+    /// 幽灵文本或编辑建议的行数超过上限，值为行数和上限。
     GhostTooManyLines { lines: usize, limit: usize },
 }
 
@@ -377,8 +386,8 @@ pub(super) enum Inbound {
         line: Option<usize>,
         /// 从 1 起的列号。
         column: Option<usize>,
-        /// 是否总在文本编辑器中打开（`view` 为 `"text"`），否则按文件树中打开的方式打开。
-        text: bool,
+        /// 打开的方式。
+        how: Opens,
     },
     /// 把页面 `page` 上输入框 `id` 的文字换成 `value`。
     SetInput {
@@ -392,6 +401,8 @@ pub(super) enum Inbound {
         value: String,
         /// 仅在输入框仍为此值时替换，避免覆盖用户后续输入。
         expected: Option<String>,
+        /// 是否只替换选区，未选中时在光标处插入。
+        insert: bool,
     },
     /// 插件为文档 `document` 的版本 `revision` 给出的颜色，替换它此前给出的颜色。
     SetColors {
@@ -444,8 +455,8 @@ pub(super) enum Inbound {
     SetLineMarks(marks::LineMarksUpdate),
     /// 文档中各行的标注。
     SetDecorations(NotesUpdate),
-    /// 文档的幽灵文本建议。
-    SetGhostText(super::ghost::GhostUpdate),
+    /// 文档的幽灵文本或编辑建议。
+    Suggest(super::ghost::Suggestion),
     /// 各文件的问题。
     SetDiagnostics(DiagnosticsUpdate),
     /// 方法不在 [`REQUESTS`] 中的请求。
@@ -813,6 +824,7 @@ fn set_input(params: &Json) -> Result<Inbound, Reason> {
                 Ok(input_text(old, true))
             })
             .transpose()?,
+        insert: params.get("insert").and_then(Json::as_bool) == Some(true),
     })
 }
 
@@ -941,11 +953,18 @@ fn open_file(params: &Json) -> Result<Inbound, Reason> {
         Some(Json::String(view)) if view == "text" => true,
         Some(_) => return Err(bad("view")),
     };
+    let read_only = optional_bool(params, "winc/openFile", "readOnly")?.unwrap_or(false);
+    let beside = optional_bool(params, "winc/openFile", "beside")?.unwrap_or(false);
+    let workspace = match params.get("origin") {
+        None | Some(Json::Null) => false,
+        Some(Json::String(origin)) if origin == "workspace" => true,
+        Some(_) => return Err(bad("origin")),
+    };
     Ok(Inbound::OpenFile {
         file,
         line: position("line")?,
         column: position("column")?,
-        text,
+        how: Opens { text, read_only, beside, workspace },
     })
 }
 
@@ -955,6 +974,15 @@ pub(super) enum FocusAt {
     Start,
     End,
     Keep,
+}
+
+/// `winc/openFile` 打开的方式。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Opens {
+    pub(super) text: bool,
+    pub(super) read_only: bool,
+    pub(super) beside: bool,
+    pub(super) workspace: bool,
 }
 
 /// Winc 应答的请求及其参数。
@@ -976,6 +1004,12 @@ pub(super) enum Request {
     ApplyEdit(EditRequest),
     /// `winc/setSelection`：设置文本文档的选区。
     SetSelection(selection::SelectionRequest),
+    /// `winc/scrollEditor`：滚动文本文档。
+    ScrollEditor(selection::ScrollRequest),
+    /// `winc/showPage`：显示插件自己的页面。
+    ShowPage { page: String, focus: bool },
+    /// 读取或设置提交信息。
+    CommitMessage(Option<String>),
     /// `winc/openFolder`：打开文件夹。
     OpenFolder {
         /// 插件给出的位置。

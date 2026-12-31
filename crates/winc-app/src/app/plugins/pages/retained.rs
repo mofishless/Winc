@@ -17,7 +17,6 @@ pub(crate) struct Slot {
     chars: usize,
     multiline: bool,
     path_chips: bool,
-    image_chips: bool,
     command_chip: Option<Arc<str>>,
     min_lines: u8,
     kind: InputKind,
@@ -38,7 +37,6 @@ impl Slot {
             self.language.as_ref(),
         );
         input.field.path_chips = self.path_chips;
-        input.field.image_chips = self.image_chips;
         input.command_chip.clone_from(&self.command_chip);
         Box::new(input)
     }
@@ -46,6 +44,14 @@ impl Slot {
     /// 只检查已有状态，不为未编辑的输入框分配空间。
     pub(in crate::app::plugins) fn active(&self) -> Option<&PageField> {
         self.state.get().map(Box::as_ref)
+    }
+
+    /// 当前的文字及其版本号，尚未编辑的初值没有版本号。
+    pub(in crate::app) fn text(&self) -> (&str, Option<u64>) {
+        match (self.active(), &self.value) {
+            (Some(input), _) => (input.field.text(), Some(input.revision)),
+            (None, value) => (value.as_ref().map_or("", |value| value.as_str()), None),
+        }
     }
 
     /// 仅借用已经分配的编辑状态。
@@ -88,7 +94,6 @@ impl PluginPage {
                 multiline,
                 min_lines,
                 path_chips,
-                image_chips,
                 command_chip,
                 language,
                 caption,
@@ -101,7 +106,6 @@ impl PluginPage {
                 let min_changed = slot.min_lines != *min_lines;
                 slot.min_lines = *min_lines;
                 slot.path_chips = *path_chips;
-                slot.image_chips = *image_chips;
                 slot.command_chip.clone_from(command_chip);
                 if slot.multiline != *multiline || slot.kind != *kind {
                     let was_password = slot.kind == InputKind::Password;
@@ -131,12 +135,10 @@ impl PluginPage {
                     input.language.clone_from(language);
                     if min_changed
                         || input.field.path_chips != *path_chips
-                        || input.field.image_chips != *image_chips
                         || input.command_chip != *command_chip
                     {
                         input.command_chip.clone_from(command_chip);
                         input.field.path_chips = *path_chips;
-                        input.field.image_chips = *image_chips;
                         input.min_lines = *min_lines;
                         input.edited();
                     }
@@ -161,7 +163,6 @@ impl PluginPage {
                 multiline,
                 min_lines,
                 path_chips,
-                image_chips,
                 command_chip,
                 kind,
                 language,
@@ -176,7 +177,6 @@ impl PluginPage {
                     multiline: *multiline,
                     min_lines: *min_lines,
                     path_chips: *path_chips,
-                    image_chips: *image_chips,
                     command_chip: command_chip.clone(),
                     kind: *kind,
                     disabled: caption.disabled,

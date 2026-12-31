@@ -372,10 +372,6 @@ impl App {
     /// 所在的页面已不显示（上一帧之后切换了标签或侧栏视图）时忽略。进程已退出的侧栏页面上
     /// 只有重新启动按钮，点击时重新启动进程。
     pub(in crate::app) fn click_page_button(&mut self, index: usize) {
-        self.click_page_button_with_clicks(index, 1);
-    }
-
-    pub(in crate::app) fn click_page_button_with_clicks(&mut self, index: usize, clicks: u8) {
         let Some((rect, hit)) = self.page_hit_at(index, self.pointer.mouse) else {
             return;
         };
@@ -419,14 +415,8 @@ impl App {
                         .find(|(rect, _)| rect.contains(x, y))
                         .map(|(_, span)| span.clone())
                 });
-                let chip = paint.geometry.as_ref().and_then(|view| {
-                    view.chip_hits
-                        .iter()
-                        .find(|(rect, _)| rect.contains(x, y))
-                        .map(|(_, span)| span.clone())
-                });
                 let geometry = paint.geometry.as_ref().map(crate::field::FieldView::linked);
-                self.focus_page_field(doc, id.clone());
+                self.focus_page_field(doc, id);
                 // 尚未量取坐标时先显示内容，保留原光标位置。
                 let Some(geometry) = geometry else {
                     self.request_redraw();
@@ -445,18 +435,11 @@ impl App {
                         field.set_caret(span.end, true);
                         field.delete(crate::field::Unit::Char, false)
                     });
-                } else if let Some(span) = chip {
-                    let value = input.field.text().get(span).unwrap_or_default().to_owned();
-                    self.send_page_event(
-                        doc,
-                        PageEvent::Chip {
-                            id,
-                            value,
-                            double: clicks >= 2,
-                        },
-                    );
                 } else if !self.press_page_code(doc) {
                     self.click_field(x, y);
+                    if self.link_modifier() {
+                        self.code_box_definition();
+                    }
                 }
                 return;
             }
@@ -690,7 +673,7 @@ impl App {
             && matches!(&page.state, PageState::Ready(tree) if tree.revision == layout.key.revision)
         {
             let (pad_top, pad_bottom) = page_pad(page);
-            layout.reveal(page, key, None, (area.h, pad_top, pad_bottom));
+            layout.reveal(page, key, None, (area.h, pad_top, pad_bottom), false);
         } else {
             page.view.reveal = Some(Reveal::Node(key.to_owned()));
         }

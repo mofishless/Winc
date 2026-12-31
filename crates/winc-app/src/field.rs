@@ -173,8 +173,6 @@ pub struct TextField {
     masked: bool,
     /// 页面多行输入框可以把路径引用作为一个编辑单位。
     pub(crate) path_chips: bool,
-    /// 页面多行输入框可以把图片引用作为一个编辑单位。
-    pub(crate) image_chips: bool,
     /// 撤销栈，最近的一步在末尾。
     undo: Vec<Snapshot>,
     /// 重做栈，最近撤销的一步在末尾。
@@ -202,17 +200,19 @@ struct History {
     entries: Vec<String>,
     /// 正在查看的条目下标（从 0 起）；没有翻阅历史时为 `None`。
     cursor: Option<usize>,
+    /// 清空历史后保留输入内容，直到再次编辑前不把它记回历史。
+    cleared: bool,
 }
 
 impl History {
     /// 记录一条历史：先移除相同条目，再追加为最新一条，并结束翻阅历史的状态。
     ///
-    /// 空文字不记录。
-    fn record(&mut self, text: &str) {
+    /// 返回是否已记录。空文字和刚清除的内容不记录。
+    fn record(&mut self, text: &str) -> bool {
         self.cursor = None;
 
-        if text.is_empty() {
-            return;
+        if text.is_empty() || self.cleared {
+            return false;
         }
 
         self.entries.retain(|e| e != text);
@@ -222,6 +222,7 @@ impl History {
         }
 
         self.entries.push(text.to_owned());
+        true
     }
 
     /// 当前文字不在历史中时先记录，以便翻阅时能找到该条目。
@@ -343,8 +344,6 @@ pub struct FieldView {
     pub area: Rect,
     /// 可见路径标签的移除按钮及其在正文中的字节范围。
     pub(crate) chip_buttons: Vec<(Rect, std::ops::Range<usize>)>,
-    /// 输入框内可交互标签的整体范围及其在正文中的字节范围。
-    pub(crate) chip_hits: Vec<(Rect, std::ops::Range<usize>)>,
     /// 文字起点的 x 坐标（逻辑像素），已减去横向滚动量。
     pub origin: f32,
     /// 横向滚动量（逻辑像素）；文字比输入框宽时，滚动使光标始终可见。
@@ -394,6 +393,16 @@ impl FieldView {
             wheeled: geometry.wheeled,
             ..Self::default()
         }
+    }
+
+    /// 多行输入框纵向滚动 `dy`（逻辑像素），停在首尾，返回是否移动。
+    pub(crate) fn scroll_by(&mut self, dy: f32) -> bool {
+        let rows = self.last_row() + 1;
+        let max = (rows as f32 * self.line_height - self.area.h).max(0.0);
+        let next = (self.scroll + dy).clamp(0.0, max);
+        let moved = next != self.scroll;
+        self.scroll = next;
+        moved
     }
 
     /// 最后一行的序号，未排版时为零。
@@ -497,6 +506,32 @@ impl FieldView {
         Some((*self.rows.get(i)?, self.stops.get(i)?.1))
     }
 
+    /// 返回字节范围 `range` 在已排版的各显示行中的（行号，起点，终点），坐标相对文字起点。
+    pub(crate) fn row_spans(&self, range: std::ops::Range<usize>) -> Vec<(u32, f32, f32)> {
+        let from = self.stops.partition_point(|&(pos, _)| pos < range.start);
+        let to = self.stops.partition_point(|&(pos, _)| pos <= range.end);
+        let mut spans: Vec<(u32, f32, f32)> = Vec::new();
+        for (&(_, x), &row) in (self.stops.iter().zip(&self.rows)).take(to).skip(from) {
+            match spans.last_mut() {
+                Some(last) if last.0 == row => last.2 = x,
+                last => {
+                    // 折行处的边界归入下一行，上一行画到行尾。
+                    if let Some(last) = last
+                        && let Some((_, end)) = self.end(last.0)
+                    {
+                        last.2 = end;
+                    }
+                    spans.push((row, x, x));
+                }
+            }
+        }
+        // 范围止于一行的开头时不包含该行。
+        if spans.len() > 1 {
+            spans.retain(|(_, a, b)| b > a);
+        }
+        spans
+    }
+
     /// 返回字节偏移 `pos` 相对文字起点的 x 坐标（逻辑像素）。
     ///
     /// `pos` 没有恰好对应的字素边界时取其后第一个边界。
@@ -549,7 +584,6 @@ impl TextField {
             tabs: false,
             masked: false,
             path_chips: false,
-            image_chips: false,
         }
     }
 
@@ -727,7 +761,7 @@ impl TextField {
         FieldValue {
             text: self.snapshot(),
             deferred_only: false,
-            caret_byte: (self.path_chips || self.image_chips).then_some(self.caret),
+            caret_byte: self.path_chips.then_some(self.caret),
             alternatives: self
                 .alternatives
                 .iter()
@@ -864,7 +898,7 @@ impl TextField {
     /// 文字与现有的相同时只全选，不记撤销步骤，也不清掉重做记录。
     pub fn set_text(&mut self, text: &str) {
         let text = if self.multiline {
-            normalize_newlines(text)
+            winc_editor::normalize_newlines(text, "\n")
         } else {
             std::borrow::Cow::Borrowed(text)
         };
@@ -969,9 +1003,9 @@ impl TextField {
         while !self.text.is_char_boundary(pos) {
             pos -= 1;
         }
-        if let Some(span) = self
-            .chip_ranges()
-            .find(|span| span.start < pos && pos < span.end)
+        if self.path_chips
+            && let Some(span) = winc_config::plugin::path_chips(&self.text)
+                .find(|span| span.start < pos && pos < span.end)
         {
             pos = if pos < self.caret {
                 span.start
@@ -1021,11 +1055,21 @@ impl TextField {
     ///
     /// 返回文字是否发生变化。
     pub fn insert(&mut self, text: &str) -> bool {
+        self.insert_text(text, true)
+    }
+
+    /// 程序插入的文字单独撤销，不与前后的键入合并。
+    pub(crate) fn insert_once(&mut self, text: &str) -> bool {
+        self.insert_text(text, false)
+    }
+
+    fn insert_text(&mut self, text: &str, merge: bool) -> bool {
         let filtered = self.filtered(text, self.room(text));
         if filtered.is_empty() {
             return false;
         }
-        let typing = self.caret == self.anchor && filtered.graphemes(true).nth(1).is_none();
+        let typing =
+            merge && self.caret == self.anchor && filtered.graphemes(true).nth(1).is_none();
         self.insert_filtered(&filtered, typing)
     }
 
@@ -1045,7 +1089,7 @@ impl TextField {
     }
 
     /// 只在字节数可能超限时计数字符。先扣除未选中的部分，避免裁剪后缀或产生多余的撤销步骤。
-    fn room(&self, text: &str) -> usize {
+    pub(crate) fn room(&self, text: &str) -> usize {
         let (from, to) = self.selection();
         if self.text.len() - (to - from) + text.len() <= self.limit() {
             return text.len();
@@ -1060,7 +1104,7 @@ impl TextField {
         let tabs = self.tabs;
         let keep = |c: char| (c == '\t' && tabs) || (!c.is_control() && accept(c));
         if self.multiline {
-            normalize_newlines(text)
+            winc_editor::normalize_newlines(text, "\n")
                 .chars()
                 .filter(|&c| c == '\n' || keep(c))
                 .take(limit)
@@ -1097,15 +1141,39 @@ impl TextField {
         let mut entries: Vec<String> = entries.into_iter().filter(|e| !e.is_empty()).collect();
         let over = entries.len().saturating_sub(HISTORY_LIMIT);
         entries.drain(..over);
-        self.history = History {
-            entries,
-            cursor: None,
-        };
+        self.history.entries = entries;
+        self.history.cursor = None;
     }
 
-    /// 把当前文字记入输入历史；查找、替换和关闭查找条时调用。
-    pub fn remember(&mut self) {
-        self.history.record(&self.text);
+    /// 清除历史并保留当前文字，关闭输入框时不再自动收录它。
+    pub(crate) fn clear_history(&mut self) {
+        self.history.entries.clear();
+        self.history.cursor = None;
+        self.history.cleared = true;
+    }
+
+    /// 在输入框之间转移同一条查询时，保留清空历史的状态。
+    pub(crate) fn inherit_history_clear(&mut self, source: &Self) {
+        if self.text() == source.text() {
+            self.history.cleared = source.history.cleared;
+        }
+    }
+
+    /// 文档各自保留查找内容，窗口只保留一份查找历史。其他文档可能已更新或清空历史，
+    /// 仅当当前位置仍对应同一条内容时继续翻阅。
+    pub(crate) fn take_history_from(&mut self, other: &mut Self) {
+        self.history.entries = std::mem::take(&mut other.history.entries);
+        self.history.cursor = self.history.cursor.filter(|&i| {
+            self.history
+                .entries
+                .get(i)
+                .is_some_and(|entry| entry == self.text())
+        });
+    }
+
+    /// 把当前文字记入输入历史，返回是否也应写入持久化历史。
+    pub fn remember(&mut self) -> bool {
+        self.history.record(&self.text)
     }
 
     /// 是否正在翻阅输入历史（上一次修改文字来自 [`TextField::recall`]）。
@@ -1172,6 +1240,7 @@ impl TextField {
         };
         let old = std::mem::replace(&mut self.text, text);
         Snapshot::push(to, old, self.caret, self.anchor);
+        self.history.cleared = false;
         self.invalidate_geometry();
         self.caret = caret;
         self.anchor = anchor;
@@ -1216,6 +1285,7 @@ impl TextField {
             Buffer::Shared(value, _) => Arc::make_mut(value),
         };
         buffer.replace_range(from..to, text);
+        self.history.cleared = false;
         self.invalidate_geometry();
         self.caret = from + text.len();
         self.anchor = self.caret;
@@ -1231,26 +1301,13 @@ impl TextField {
     /// `pos` 总在字符边界上（由 [`Self::set_caret`] 保证），按字节切片不会 panic。
     fn boundary(&self, pos: usize, unit: Unit, forward: bool) -> usize {
         let target = self.text_boundary(pos, unit, forward);
-        if let Some(span) = self
-            .chip_ranges()
-            .find(|span| span.start < target && target < span.end)
+        if self.path_chips
+            && let Some(span) = winc_config::plugin::path_chips(&self.text)
+                .find(|span| span.start < target && target < span.end)
         {
             return if forward { span.end } else { span.start };
         }
         target
-    }
-
-    fn chip_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        let mut ranges: Vec<_> = if self.path_chips {
-            winc_config::plugin::path_chips(&self.text).collect()
-        } else {
-            Vec::new()
-        };
-        if self.image_chips {
-            ranges.extend(winc_config::plugin::image_chips(&self.text));
-        }
-        ranges.sort_by_key(|range| range.start);
-        ranges.into_iter()
     }
 
     fn text_boundary(&self, pos: usize, unit: Unit, forward: bool) -> usize {
@@ -1307,12 +1364,14 @@ impl TextField {
     }
 }
 
-/// 将多行输入框文本中的 `\r\n` 和单独的 `\r` 统一为 `\n`。
-fn normalize_newlines(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\r') {
-        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+/// 在单行内显示多行查询，保留换行位置。光标和选区的字节偏移仍以原文为准。
+pub(crate) fn single_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(['\n', '\r']) {
+        winc_editor::normalize_newlines(text, "\n")
+            .replace('\n', "↵")
+            .into()
     } else {
-        std::borrow::Cow::Borrowed(text)
+        text.into()
     }
 }
 
