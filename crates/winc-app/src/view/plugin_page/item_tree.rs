@@ -146,6 +146,17 @@ pub(super) fn draw(
                     },
                 ));
             }
+        } else {
+            // 隐藏的动作仍占用命中序号，避免悬浮行切换时后续行的序号跳动。
+            for _ in item.actions.iter() {
+                push_hit(
+                    app,
+                    (Rect::new(0.0, 0.0, 0.0, 0.0), area),
+                    paint.doc,
+                    empty_id(),
+                    HitKind::Inert,
+                );
+            }
         }
 
         let hit = PageHit {

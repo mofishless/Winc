@@ -1495,7 +1495,7 @@
           }
         },
         "buttons": {
-          "description": "Buttons on the tab bar, status bar or plugin toolbar. rightBar stacks buttons vertically at the right edge and works without an open document.",
+          "description": "Buttons on the tab bar, status bar, plugin toolbar, sidebar, Git commit card or right toolbar. The sidebar shows buttons above the file tree. rightBar stacks buttons vertically at the right edge and works without an open document.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/button"
@@ -4136,12 +4136,18 @@
         "winc:layers",
         "winc:cpu",
         "winc:archive",
+        "winc:unarchive",
         "winc:container",
         "winc:send",
         "winc:share",
         "winc:generate",
         "winc:print",
-        "winc:add"
+        "winc:add",
+        "winc:edit",
+        "winc:fork",
+        "winc:mcp",
+        "winc:think",
+        "winc:move"
       ]
     },
     "setting": {

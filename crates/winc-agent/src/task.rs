@@ -215,6 +215,14 @@ impl Task {
         self.title.as_deref()
     }
 
+    /// 是否已经开始过实际对话。
+    pub fn has_chat(&self) -> bool {
+        self.timeline
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry, Entry::User { text, .. } if !text.trim().is_empty()))
+    }
+
     /// 归入列表里的哪一组。
     pub fn group(&self) -> Group {
         match &self.state {
