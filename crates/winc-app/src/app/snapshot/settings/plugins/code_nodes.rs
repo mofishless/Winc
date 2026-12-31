@@ -649,6 +649,7 @@ fn tree_row_actions_stay_stable_between_rows() {
     delete_for_test(&dir).unwrap();
 }
 
+
 /// 按住期间插件更新页面时，松开仍点击按下的控件，不点击已换掉、禁用或移到指针下的控件。
 #[test]
 fn page_clicks_follow_the_pressed_control_across_updates() {
