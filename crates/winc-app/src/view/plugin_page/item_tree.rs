@@ -59,8 +59,22 @@ pub(super) fn draw(
         false => area.intersect(Rect::new(slot.x, area.y, slot.w, area.h)),
     };
     let own = Rect::new(x, slot.y, w, TREE_ROW);
-    let deepest = ((w - (tree_label_x(own, 0, 0.0) - x) - NAME_MIN - END_INSET) / TREE_INDENT)
-        .max(0.0) as usize;
+    let deepest = match rows.tree.scroll_x {
+        true => usize::MAX,
+        false => ((w - (tree_label_x(own, 0, 0.0) - x) - NAME_MIN - END_INSET) / TREE_INDENT)
+            .max(0.0) as usize,
+    };
+    // 横向滚动使缩进、图标和文字一起左移，右端的标记和底色不动。
+    let ui = app.fonts.ui;
+    let (mut widest, offset) = match app.plugin_page(paint.doc).map(|page| &page.view) {
+        Some(view) if rows.tree.scroll_x => {
+            let kept = view.trees.get(id).map(|state| state.widest);
+            let widest = kept.filter(|kept| kept.1 == ui).map_or(0.0, |kept| kept.0);
+            (widest, view.offsets.get(id).copied().unwrap_or(0.0))
+        }
+        _ => (0.0, 0.0),
+    };
+    let shift = -(offset * frame.scale()).round() / frame.scale();
 
     for (row, item) in rows.iter_from(first) {
         let y = slot.y + row as f32 * TREE_ROW;
@@ -71,7 +85,7 @@ pub(super) fn draw(
             rect: Rect::new(x, y, w, TREE_ROW),
             clip,
             depth: usize::from(item.depth).min(deepest),
-            shift: 0.0,
+            shift,
         };
         let state = (app.plugin_page(paint.doc)).and_then(|page| page.view.trees.get(id));
         let base_hit = app.hits.plugin_page.len();
@@ -87,25 +101,26 @@ pub(super) fn draw(
             ringed: ringed && row == 0,
             open: state.is_some_and(|state| state.is_open(item)),
         };
-        let cut = draw_item(app, frame, paint, rows, (item, place), look);
+        let (cut, width) = draw_item(app, frame, paint, rows, (item, place), look);
+        widest = widest.max(width);
 
-        for (index, action) in item.actions.iter().enumerate() {
-            let x = place.rect.right()
-                - END_INSET
-                - ACTION_SIZE * (index as f32 + 1.0)
-                - END_GAP * index as f32;
-            let button = Rect::new(
-                x,
-                place.rect.y + ((place.rect.h - ACTION_SIZE) / 2.0).round(),
-                ACTION_SIZE,
-                ACTION_SIZE,
-            );
-            let hit = app.hits.plugin_page.len();
-            let hovered = look.hovered && app.pointer.hover == Hover::PluginPage(hit);
-            if hovered {
-                frame.rect_clipped(button, RADIUS_ROW, app.palette.hover, area);
-            }
-            if look.hovered {
+        if look.hovered {
+            for (index, action) in item.actions.iter().enumerate() {
+                let x = place.rect.right()
+                    - END_INSET
+                    - ACTION_SIZE * (index as f32 + 1.0)
+                    - END_GAP * index as f32;
+                let button = Rect::new(
+                    x,
+                    place.rect.y + ((place.rect.h - ACTION_SIZE) / 2.0).round(),
+                    ACTION_SIZE,
+                    ACTION_SIZE,
+                );
+                let hit = app.hits.plugin_page.len();
+                let hovered = app.pointer.hover == Hover::PluginPage(hit);
+                if hovered {
+                    frame.rect_clipped(button, RADIUS_ROW, app.palette.hover, area);
+                }
                 let ink = if hovered {
                     app.palette.text
                 } else {
@@ -119,21 +134,29 @@ pub(super) fn draw(
                     button.intersect(area),
                     |_| center(button),
                 );
+                app.hits.plugin_page.push((
+                    button.intersect(area),
+                    PageHit {
+                        stamp: paint.stamp,
+                        doc: paint.doc,
+                        id: Arc::clone(&action.id),
+                        url: None,
+                        kind: HitKind::Button,
+                        tip: action.tooltip.clone(),
+                    },
+                ));
             }
-            let rect = look.hovered
-                .then(|| button.intersect(area))
-                .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0));
-            app.hits.plugin_page.push((
-                rect,
-                PageHit {
-                    stamp: paint.stamp,
-                    doc: paint.doc,
-                    id: Arc::clone(&action.id),
-                    url: None,
-                    kind: HitKind::Button,
-                    tip: action.tooltip.clone(),
-                },
-            ));
+        } else {
+            // 隐藏的动作仍占用命中序号，避免悬浮行切换时后续行的序号跳动。
+            for _ in item.actions.iter() {
+                push_hit(
+                    app,
+                    (Rect::new(0.0, 0.0, 0.0, 0.0), area),
+                    paint.doc,
+                    empty_id(),
+                    HitKind::Inert,
+                );
+            }
         }
 
         let hit = PageHit {
@@ -150,6 +173,26 @@ pub(super) fn draw(
         };
         app.hits.page_items.push((Arc::clone(&item.id), cut));
         app.hits.plugin_page.push((bounds.intersect(area), hit));
+    }
+    if !rows.tree.scroll_x {
+        return;
+    }
+    let state = (app.plugin_page_mut(paint.doc)).and_then(|page| page.view.trees.get_mut(id));
+    if let Some(state) = state {
+        state.widest = (widest, ui);
+    }
+    let max = (widest - w).max(0.0);
+    // 列表变宽或内容变短之后，滚动位置随范围收回。
+    if offset > max && paint.save_offsets {
+        if let Some(page) = app.plugin_page_mut(paint.doc) {
+            page.view.sync_offset(id, max, max, false);
+        }
+        app.request_redraw();
+    }
+    let offset = offset.min(max);
+    let track = Rect::new(x, slot.y, w, slot.h).intersect(area);
+    if let Some((thumb, look)) = paint.bars.show_across(app, id, track, (offset, max)) {
+        draw_thumb(frame, &app.palette, thumb, look);
     }
 }
 
@@ -170,9 +213,10 @@ struct Look {
     open: bool,
 }
 
-/// 在 `place` 处绘制一项，返回名称或说明是否没有完整显示。
+/// 在 `place` 处绘制一项，返回名称或说明是否没有完整显示，和完整显示这一项所需的宽度。
 ///
-/// 放不下时先截短说明，再让名称在末尾淡出。右端的标记和计数始终完整。
+/// 放不下时先截短说明，再让名称在末尾淡出，可以横向滚动的列表不截短说明。右端的标记和计数始终
+/// 完整。
 fn draw_item(
     app: &mut App,
     frame: &mut Frame<'_>,
@@ -180,7 +224,7 @@ fn draw_item(
     rows: &TreeRows,
     (item, place): (&TreeItem, TreeRow),
     look: Look,
-) -> bool {
+) -> (bool, f32) {
     let p = &*app.palette;
     let (rect, area) = (place.rect, place.clip);
     let (size, small) = (app.fonts.ui, app.fonts.ui_small);
@@ -241,7 +285,10 @@ fn draw_item(
     let arrow = item.expandable.then_some(f32::from(u8::from(look.open)));
     let icon = match &item.icon {
         Some(ItemIcon::File(name)) => Some(RowIcon::File(name)),
-        Some(ItemIcon::Folder) => Some(RowIcon::Folder(look.open)),
+        Some(ItemIcon::Folder) => Some(RowIcon::Folder {
+            name: &item.text,
+            open: look.open,
+        }),
         Some(ItemIcon::Image(_)) | None => None,
     };
     place.draw_lead(app, frame, arrow, icon);
@@ -260,20 +307,22 @@ fn draw_item(
     };
     let clip = Rect::new(area.x, area.y, (right - area.x).max(0.0), area.h).intersect(area);
     ui_text(frame, app, label_x, rect, &item.text, color, clip);
-    if cut {
-        place.fade_end(app, frame, (right, NAME_FADE), (paint.base, fill));
-    }
-
-    let mut shortened = cut;
+    let mut content = label_end;
     if !item.detail.is_empty() {
         let x = label_end + DETAIL_GAP;
         let room = limit - x;
-        let fits = frame.measure(Font::ui(small), &item.detail) <= room;
-        shortened |= !fits;
-        if fits || room >= DETAIL_MIN {
+        content = x + frame.measure(Font::ui(small), &item.detail);
+        let fits = content <= limit;
+        if rows.tree.scroll_x {
+            ui_text_small(frame, app, x, rect, &item.detail, p.text_dim, clip);
+        } else if fits || room >= DETAIL_MIN {
             let shown = clipped_with(&mut paint.labels, frame, &item.detail, (small, room), true);
             ui_text_small(frame, app, x, rect, shown, p.text_dim, clip);
         }
+    }
+
+    if cut || rows.tree.scroll_x && content > limit {
+        place.fade_end(app, frame, (right, NAME_FADE), (paint.base, fill));
     }
 
     if let Some((text, x)) = &count {
@@ -282,5 +331,6 @@ fn draw_item(
     if let Some((mark, x)) = &mark {
         mark.draw(app, frame, *x, &place);
     }
-    shortened
+    let width = content - place.shift - rect.x + rect.right() - limit;
+    (content > limit || place.shift < 0.0, width)
 }
