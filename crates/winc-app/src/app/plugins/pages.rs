@@ -529,7 +529,7 @@ impl PluginPage {
 
     /// 把普通输入框 `id` 的文字换成 `value`，尚未发出的改动作废。单行输入框中的换行变为
     /// 空格。找不到普通输入框时返回空，超出文字限额时返回假。
-    pub(crate) fn set_input(
+    pub(super) fn set_input(
         &mut self,
         id: &str,
         value: &Arc<String>,

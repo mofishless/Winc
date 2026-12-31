@@ -119,6 +119,7 @@ impl App {
         self.place_git_and_plugin_panels();
         self.place_terminal();
         self.place_docked_outline();
+        self.place_docked_open_editors();
         self.place_window_controls();
         self.place_right_bar();
         self.place_panes();

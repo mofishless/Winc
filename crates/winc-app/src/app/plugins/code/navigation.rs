@@ -119,7 +119,7 @@ impl App {
         name: &str,
         tab: Option<u64>,
         id: String,
-        focus: Option<messages::FocusAt>,
+        (focus, top): (Option<messages::FocusAt>, bool),
         received: Instant,
     ) -> Result<(), Failure> {
         let section = (focus.is_none())
@@ -187,10 +187,12 @@ impl App {
             self.report_page_focus();
         }
         self.open_to_tree_selection(doc, &id);
-        self.plugin_page_mut(doc)
-            .ok_or(Failure::PageDenied)?
-            .view
-            .reveal = Some(Reveal::Node(id));
+        let page = self.plugin_page_mut(doc).ok_or(Failure::PageDenied)?;
+        page.view.reveal = Some(if top {
+            Reveal::Top(id)
+        } else {
+            Reveal::Node(id)
+        });
         self.request_redraw();
         Ok(())
     }

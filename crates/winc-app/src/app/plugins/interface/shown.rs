@@ -33,7 +33,24 @@ impl App {
         if bar.requires_document() && self.plugin_button_document().is_none() {
             return Err(Hidden::NoDocument);
         }
-        let at = PluginTarget::Active;
+        let git = if bar == ButtonLocation::GitCommit {
+            let repository = self
+                .git
+                .root
+                .as_ref()
+                .filter(|_| self.git_enabled())
+                .ok_or(Hidden::NoRepository)?;
+            if !self.commit_shown() {
+                return Err(Hidden::GitCommitOff);
+            }
+            Some(GitMenuTarget {
+                repository: repository.clone(),
+                object: GitObject::Repository,
+            })
+        } else {
+            None
+        };
+        let at = git.as_ref().map_or(PluginTarget::Active, PluginTarget::Git);
         let input = self.interface_input(at, self.plugin_command_context_at(at).platform());
         if let Some(hidden) = self.plugin_entry_hidden(entry, &input, at) {
             return Err(hidden);

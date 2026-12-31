@@ -977,6 +977,24 @@ fn usage_chip_precedes_the_active_composer_action() {
 }
 
 #[test]
+fn empty_composer_action_does_not_clear_context_usage() {
+    let (mut host, fake, root) = conversing(true, |_| {});
+    fake.send(r#"{"method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"usage_update","used":3000,"size":100000}}}"#);
+    host.refresh();
+    let prompts_before = fake.requests("session/prompt").len();
+    host.handle("winc/click", &click("enqueue"));
+    assert_eq!(fake.requests("session/prompt").len(), prompts_before);
+    fake.send(r#"{"method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"usage_update","used":0,"size":100000}}}"#);
+    host.refresh();
+    assert!(
+        shown(&host)
+            .iter()
+            .any(|node| { text(node, "id") == Some("usage") && text(node, "text") == Some("3%") })
+    );
+    finish(host, &root);
+}
+
+#[test]
 fn tool_output_scroll_ids_survive_streaming_updates() {
     let (mut host, fake, root) = conversing(true, |_| {});
     for id in ["first", "second"] {
