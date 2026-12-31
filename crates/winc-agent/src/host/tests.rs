@@ -1667,6 +1667,12 @@ fn a_new_task_hides_title_actions_before_its_first_message() {
         zh: true,
         ..Host::default()
     };
+    host.panel = Some(2);
+    host.panel();
+    assert!(
+        !host.out.last().unwrap().compact().contains(&task.id),
+        "没有聊天内容的新任务不应出现在任务列表"
+    );
     // 打开的工作目录在 dev 分支上：输入区下面能选分支。
     host.places = places(&root, std::iter::empty());
     host.places[0].branch = Some("dev".into());

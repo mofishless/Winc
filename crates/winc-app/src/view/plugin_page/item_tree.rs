@@ -89,23 +89,23 @@ pub(super) fn draw(
         };
         let cut = draw_item(app, frame, paint, rows, (item, place), look);
 
-        if look.hovered {
-            for (index, action) in item.actions.iter().enumerate() {
-                let x = place.rect.right()
-                    - END_INSET
-                    - ACTION_SIZE * (index as f32 + 1.0)
-                    - END_GAP * index as f32;
-                let button = Rect::new(
-                    x,
-                    place.rect.y + ((place.rect.h - ACTION_SIZE) / 2.0).round(),
-                    ACTION_SIZE,
-                    ACTION_SIZE,
-                );
-                let hit = app.hits.plugin_page.len();
-                let hovered = app.pointer.hover == Hover::PluginPage(hit);
-                if hovered {
-                    frame.rect_clipped(button, RADIUS_ROW, app.palette.hover, area);
-                }
+        for (index, action) in item.actions.iter().enumerate() {
+            let x = place.rect.right()
+                - END_INSET
+                - ACTION_SIZE * (index as f32 + 1.0)
+                - END_GAP * index as f32;
+            let button = Rect::new(
+                x,
+                place.rect.y + ((place.rect.h - ACTION_SIZE) / 2.0).round(),
+                ACTION_SIZE,
+                ACTION_SIZE,
+            );
+            let hit = app.hits.plugin_page.len();
+            let hovered = look.hovered && app.pointer.hover == Hover::PluginPage(hit);
+            if hovered {
+                frame.rect_clipped(button, RADIUS_ROW, app.palette.hover, area);
+            }
+            if look.hovered {
                 let ink = if hovered {
                     app.palette.text
                 } else {
@@ -119,18 +119,21 @@ pub(super) fn draw(
                     button.intersect(area),
                     |_| center(button),
                 );
-                app.hits.plugin_page.push((
-                    button.intersect(area),
-                    PageHit {
-                        stamp: paint.stamp,
-                        doc: paint.doc,
-                        id: Arc::clone(&action.id),
-                        url: None,
-                        kind: HitKind::Button,
-                        tip: action.tooltip.clone(),
-                    },
-                ));
             }
+            let rect = look.hovered
+                .then(|| button.intersect(area))
+                .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0));
+            app.hits.plugin_page.push((
+                rect,
+                PageHit {
+                    stamp: paint.stamp,
+                    doc: paint.doc,
+                    id: Arc::clone(&action.id),
+                    url: None,
+                    kind: HitKind::Button,
+                    tip: action.tooltip.clone(),
+                },
+            ));
         }
 
         let hit = PageHit {

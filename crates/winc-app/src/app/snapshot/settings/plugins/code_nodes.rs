@@ -608,6 +608,47 @@ fn tree_row_actions_reveal_on_hover_and_click() {
     delete_for_test(&dir).unwrap();
 }
 
+#[test]
+fn tree_row_actions_stay_stable_between_rows() {
+    let (mut app, dir) = page_app("plugin-page-tree-action-between");
+    let action = |id: &str| {
+        Json::object([
+            ("id", text(id)),
+            ("text", text(id)),
+            (
+                "actions",
+                Json::Array(vec![Json::object([
+                    ("id", text(&format!("archive:{id}"))),
+                    ("icon", text("winc:archive")),
+                ])]),
+            ),
+        ])
+    };
+    render_nodes(&mut app, vec![tree(vec![action("a"), action("b")])]);
+    paint(&mut app);
+    let row = app
+        .hits
+        .plugin_page
+        .iter()
+        .find(|(_, hit)| hit.kind == HitKind::TreeRow(0))
+        .map(|(rect, _)| *rect)
+        .unwrap();
+    let x = row.right() - 16.0 - 14.0;
+    app.on_mouse_move(x, row.bottom());
+    for _ in 0..4 {
+        paint(&mut app);
+        let buttons: Vec<_> = app
+            .hits
+            .plugin_page
+            .iter()
+            .filter(|(_, hit)| hit.id.as_ref().starts_with("archive:"))
+            .map(|(rect, hit)| (hit.id.to_string(), rect.y))
+            .collect();
+        assert_eq!(buttons, [("archive:b".to_owned(), row.bottom() - 2.0)]);
+    }
+    delete_for_test(&dir).unwrap();
+}
+
 /// 按住期间插件更新页面时，松开仍点击按下的控件，不点击已换掉、禁用或移到指针下的控件。
 #[test]
 fn page_clicks_follow_the_pressed_control_across_updates() {

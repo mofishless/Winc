@@ -463,13 +463,15 @@ impl Host {
             };
             let tasks: Vec<_> = r
                 .tasks()
-                .filter(|t| !t.archived && t.group() == group && matches_search(t, &query))
+                .filter(|t| {
+                    t.has_chat() && !t.archived && t.group() == group && matches_search(t, &query)
+                })
                 .collect();
             add_group(group.name(), title, tasks);
         }
         let archived: Vec<_> = r
             .tasks()
-            .filter(|t| t.archived && matches_search(t, &query))
+            .filter(|t| t.has_chat() && t.archived && matches_search(t, &query))
             .collect();
         add_group("archived", self.tr("已归档", "Archived"), archived);
         let nodes = vec![
