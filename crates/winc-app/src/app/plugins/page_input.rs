@@ -409,14 +409,14 @@ impl App {
                     return;
                 };
                 let (x, y) = self.pointer.mouse;
-                let remove = paint.geometry.as_ref().and_then(|view| {
-                    view.chip_buttons
+                let chip = paint.geometry.as_ref().and_then(|view| {
+                    view.chip_hits
                         .iter()
-                        .find(|(rect, _)| rect.contains(x, y))
-                        .map(|(_, span)| span.clone())
+                        .find(|hit| hit.area.contains(x, y))
+                        .map(|hit| (hit.range.clone(), hit.close.contains(x, y)))
                 });
                 let geometry = paint.geometry.as_ref().map(crate::field::FieldView::linked);
-                self.focus_page_field(doc, id);
+                self.focus_page_field(doc, id.clone());
                 // 尚未量取坐标时先显示内容，保留原光标位置。
                 let Some(geometry) = geometry else {
                     self.request_redraw();
@@ -426,10 +426,16 @@ impl App {
                     return;
                 };
                 input.field.view = geometry;
-                if let Some(span) = remove
+                if let Some((span, remove)) = chip
                     && input.field.path_chips
                     && winc_config::plugin::path_chips(input.field.text()).any(|r| r == span)
                 {
+                    if !remove {
+                        let value = input.field.text()[span].to_owned();
+                        let double = self.click_count(x, y) >= 2;
+                        self.send_page_event(doc, PageEvent::Chip { id, value, double });
+                        return;
+                    }
                     self.edit_field(|field| {
                         field.set_caret(span.start, false);
                         field.set_caret(span.end, true);

@@ -994,6 +994,7 @@ pub(super) enum Request {
         tab: Option<u64>,
         id: String,
         focus: Option<FocusAt>,
+        top: bool,
     },
     /// `winc/getEditor`：读取当前文本文档，`text` 为假时不带全文。
     GetEditor {
@@ -1099,11 +1100,17 @@ fn navigate(params: &Json, focus: bool) -> Result<Request, Reason> {
     } else {
         None
     };
+    let top = match params.get("place") {
+        None | Some(Json::Null) => false,
+        Some(Json::String(place)) if place == "top" && focus.is_none() => true,
+        Some(_) => return Err(bad("place")),
+    };
     Ok(Request::Navigate {
         page,
         tab: read_tab(params).ok_or_else(|| bad("tab"))?,
         id,
         focus,
+        top,
     })
 }
 

@@ -2779,7 +2779,8 @@ fn agent_inline_paths() {
         let field = &mut app.focused_page_field().unwrap().field;
         let original = field.text().to_owned();
         let geometry = field.view.cached.upgrade().unwrap();
-        let (close, range) = geometry.chip_buttons[0].clone();
+        let close = geometry.chip_hits[0].close;
+        let range = geometry.chip_hits[0].range.clone();
         assert!(close.w > 0. && close.h > 0.);
         assert!(
             !geometry
@@ -2840,8 +2841,20 @@ fn command_chip_keeps_text_editable_and_path_separate() {
     let styled = geometry(&mut app);
     let end = "/plan".len();
     assert!(styled.x_of(end) > plain.x_of(end));
-    assert_eq!(styled.chip_buttons.len(), 1);
-    assert_eq!(&draft[styled.chip_buttons[0].1.clone()], r#"@"crates/""#);
+    assert_eq!(styled.chip_hits.len(), 1);
+    assert_eq!(&draft[styled.chip_hits[0].range.clone()], r#"@"crates/""#);
+    let chip = styled.chip_hits[0].area;
+    app.on_mouse_move(chip.x + 5., chip.y + chip.h / 2.);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_up(MouseButton::Left);
+    let messages = sent_messages(&mut app);
+    let params = messages
+        .iter()
+        .find(|m| m.get("method") == Some(&text("winc/chip")))
+        .and_then(|m| m.get("params"))
+        .unwrap();
+    assert_eq!(params.get("value"), Some(&text(r#"@"crates/""#)));
+    assert_eq!(params.get("double"), Some(&Json::Bool(false)));
     let field = &mut app.focused_page_field().unwrap().field;
     field.set_caret(end, false);
     field.move_caret(crate::field::Unit::Char, false, false);
@@ -2850,6 +2863,11 @@ fn command_chip_keeps_text_editable_and_path_separate() {
     update_node(&mut app, "prompt", prompt("/pla"));
     paint(&mut app);
     assert_eq!(geometry(&mut app).x_of(end), plain.x_of(end));
+    let close = geometry(&mut app).chip_hits[0].close;
+    app.on_mouse_move(close.x + close.w / 2., close.y + close.h / 2.);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_up(MouseButton::Left);
+    assert_eq!(app.focused_page_field().unwrap().field.text(), "/plan  继续");
     delete_for_test(&dir).unwrap();
 }
 
@@ -2873,7 +2891,8 @@ fn agent_inline_command() {
         paint(&mut app);
         let field = &app.focused_page_field().unwrap().field;
         let geometry = field.view.cached.upgrade().unwrap();
-        let (close, span) = geometry.chip_buttons[0].clone();
+        let close = geometry.chip_hits[0].close;
+        let span = geometry.chip_hits[0].range.clone();
         assert_eq!(&field.text()[span], r#"@"crates/""#);
         app.on_mouse_move(close.x + close.w / 2., close.y + close.h / 2.);
         app.on_mouse_down(MouseButton::Left);

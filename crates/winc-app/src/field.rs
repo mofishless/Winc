@@ -335,6 +335,14 @@ impl<R: Starts> AreaWrap<R> {
     }
 }
 
+/// 路径标签和移除按钮的点击区域，以及对应的正文字节范围。
+#[derive(Debug, Clone)]
+pub(crate) struct ChipHit {
+    pub(crate) area: Rect,
+    pub(crate) close: Rect,
+    pub(crate) range: std::ops::Range<usize>,
+}
+
 /// 绘制时记录的几何，供鼠标点击和拖选使用。
 #[derive(Debug, Clone, Default)]
 pub struct FieldView {
@@ -342,8 +350,8 @@ pub struct FieldView {
     pub(crate) cached: std::sync::Weak<FieldView>,
     /// 输入框的绘制区域。
     pub area: Rect,
-    /// 可见路径标签的移除按钮及其在正文中的字节范围。
-    pub(crate) chip_buttons: Vec<(Rect, std::ops::Range<usize>)>,
+    /// 可见的路径标签。
+    pub(crate) chip_hits: Vec<ChipHit>,
     /// 文字起点的 x 坐标（逻辑像素），已减去横向滚动量。
     pub origin: f32,
     /// 横向滚动量（逻辑像素）；文字比输入框宽时，滚动使光标始终可见。

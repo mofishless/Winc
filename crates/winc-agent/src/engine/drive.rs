@@ -798,6 +798,18 @@ impl Runner {
 
     /// 并入一个会话更新。
     fn updated(&mut self, id: &str, update: &Update) {
+        // 智能体在恢复会话或开始刷新时可能先报告一个 `used=0` 的初始值。
+        // 这不是上下文已经被清空的信号。保留同一窗口已有的用量，避免空的追加操作
+        // 触发重绘后把上下文百分比闪回 0%。真正更换会话时 `task.usage` 已被清除，
+        // 因此仍会接受新的零值。
+        if let Update::Usage { used: 0, size } = update
+            && self.task(id).is_some_and(|task| {
+                task.usage
+                    .is_some_and(|(previous, previous_size)| previous > 0 && previous_size == *size)
+            })
+        {
+            return;
+        }
         if let Update::User(body) = update
             && self
                 .links

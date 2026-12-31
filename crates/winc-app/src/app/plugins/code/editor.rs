@@ -278,8 +278,9 @@ impl App {
                 tab,
                 id,
                 focus,
+                top,
             }) => self
-                .navigate_page(plugin, &page, tab, id, focus, received)
+                .navigate_page(plugin, &page, tab, id, (focus, top), received)
                 .map(|()| Json::Null),
             Ok(Request::ApplyEdit(edit)) => self.code_apply_edit(plugin, &edit, received, receipt),
             Ok(Request::SetSelection(request)) => {
